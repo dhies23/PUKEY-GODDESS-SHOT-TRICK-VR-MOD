@@ -1,0 +1,116 @@
+{
+  "action_sets": [
+    {
+      "name": "/actions/frame",
+      "usage": "leftright"
+    }
+  ],
+  "actions": [
+    {
+      "name": "/actions/frame/in/a",
+      "type": "boolean",
+      "requirement": "optional"
+    },
+    {
+      "name": "/actions/frame/in/b",
+      "type": "boolean",
+      "requirement": "optional"
+    },
+    {
+      "name": "/actions/frame/in/x",
+      "type": "boolean",
+      "requirement": "optional"
+    },
+    {
+      "name": "/actions/frame/in/y",
+      "type": "boolean",
+      "requirement": "optional"
+    },
+    {
+      "name": "/actions/frame/in/up",
+      "type": "boolean",
+      "requirement": "optional"
+    },
+    {
+      "name": "/actions/frame/in/down",
+      "type": "boolean",
+      "requirement": "optional"
+    },
+    {
+      "name": "/actions/frame/in/left",
+      "type": "boolean",
+      "requirement": "optional"
+    },
+    {
+      "name": "/actions/frame/in/right",
+      "type": "boolean",
+      "requirement": "optional"
+    },
+    {
+      "name": "/actions/frame/in/back",
+      "type": "boolean",
+      "requirement": "optional"
+    },
+    {
+      "name": "/actions/frame/in/start",
+      "type": "boolean",
+      "requirement": "optional"
+    },
+    {
+      "name": "/actions/frame/in/lb",
+      "type": "boolean",
+      "requirement": "optional"
+    },
+    {
+      "name": "/actions/frame/in/rb",
+      "type": "boolean",
+      "requirement": "optional"
+    },
+    {
+      "name": "/actions/frame/in/ls",
+      "type": "boolean",
+      "requirement": "optional"
+    },
+    {
+      "name": "/actions/frame/in/rs",
+      "type": "boolean",
+      "requirement": "optional"
+    },
+    {
+      "name": "/actions/frame/in/lg",
+      "type": "boolean",
+      "requirement": "optional"
+    },
+    {
+      "name": "/actions/frame/in/rg",
+      "type": "boolean",
+      "requirement": "optional"
+    },
+    {
+      "name": "/actions/frame/in/lstick",
+      "type": "vector2",
+      "requirement": "optional"
+    },
+    {
+      "name": "/actions/frame/in/rstick",
+      "type": "vector2",
+      "requirement": "optional"
+    },
+    {
+      "name": "/actions/frame/in/lt",
+      "type": "vector1",
+      "requirement": "optional"
+    },
+    {
+      "name": "/actions/frame/in/rt",
+      "type": "vector1",
+      "requirement": "optional"
+    }
+  ],
+  "default_bindings": [
+    {
+      "controller_type": "frame_controller",
+      "binding_url": "frame_bindings.json"
+    }
+  ]
+}

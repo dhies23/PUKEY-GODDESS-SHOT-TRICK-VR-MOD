@@ -1,0 +1,17 @@
+/build/
+/out/
+/log/
+/state/
+/vendor/
+/release/
+__pycache__/
+*.pyc
+*.obj
+*.pdb
+*.zip
+.env*
+/game_directory.txt
+/path_check.json
+
+/PukeVR.exe
+/PukeVRInput.exe
