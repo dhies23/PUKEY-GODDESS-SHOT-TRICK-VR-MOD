@@ -64,7 +64,11 @@ python build_apps.py
 ```
 
 重新打包需要将上方发布的原始 ZIP 放到 vendor 目录中，保留原文件名。运行 `python package.py` 将重新编译的启动器、输入程序和渲染模块与原包中的 OpenXR 加载器、注入工具、UI 模块、背景及第三方许可合并到 release 目录。打包脚本会核对原包的 SHA-256。运行 `check_registry.py` 时需要另备 Khronos OpenXR 注册表文件 `build/xr.xml`。
+
+
 计划后续更新内容
+
+
 0  多游戏版本兼容 
 1.   拆分游戏ui  各自拆分摆到合理位置  部分ui可以被vr 控制器触发
 2.vr控制器显示为与主角类似的动漫风 礼服 白手套手
