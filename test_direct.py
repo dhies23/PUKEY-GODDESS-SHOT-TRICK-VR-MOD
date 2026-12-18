@@ -7,7 +7,17 @@ import desktop_view, cup_assist
 def test_direct():
     actions=json.loads(Path('frame_input/actions.json').read_text())['actions']
     bindings=Path('frame_input/frame_bindings.json').read_text()
-    assert len(actions)==20 and all(a['name'] in bindings for a in actions)
+    assert len(actions)==22 and all(a['name'] in bindings for a in actions)
+    hands={a['name']:a['skeleton'] for a in actions if a['type']=='skeleton'}
+    assert set(hands.values())=={'/skeleton/hand/left','/skeleton/hand/right'}
+    for binding in json.loads(Path('frame_input/actions.json').read_text())['default_bindings']:
+        profile=json.loads((Path('frame_input')/binding['binding_url']).read_text())
+        assert profile['controller_type']==binding['controller_type']
+        records=profile['bindings']['/actions/frame']['skeleton']
+        assert len(records)==2
+        for record in records:
+            side=hands[record['output']].split('/')[-1]
+            assert record['path']==f'/user/hand/{side}/input/skeleton/{side}'
     buf=ctypes.create_string_buffer(1024)
     base=ctypes.addressof(buf)
     struct.pack_into('<III',buf,p.OFF_WORLD,p.MAGIC_WORLD,0,1)
@@ -40,5 +50,5 @@ def test_direct():
         assert abs(p.movement(0,1,90)[0]-1)<.001
         struct.pack_into('<I',buf,p.OFF_PAD+4,3)
         assert p.read_input(base) is None
-        print('PASS 20 bindings, movement, both triggers, A/B, D-pad, held keys, timeout and incomplete writes')
+        print('PASS 20 controls, two hands across four profiles, movement, both triggers, A/B, D-pad, held keys, timeout and incomplete writes')
 if __name__=='__main__':test_direct()

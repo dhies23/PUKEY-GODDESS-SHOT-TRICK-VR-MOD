@@ -1,4 +1,4 @@
-import os, time, tempfile, shutil, subprocess, sys
+import json, os, time, tempfile, shutil, subprocess, sys
 from pathlib import Path
 from unittest.mock import patch, Mock
 import vr_boot as boot, frame_runtime, pukevr_pad as p
@@ -17,11 +17,38 @@ def run():
         root=Path(td)
         for n in ['build','out','log']:(root/n).mkdir()
         for n in ['PukeVRInput.exe','PukeVR.exe']:shutil.copy2(Path('build/dist')/n,root/n)
-        shutil.copy2('build/frame_input_probe.exe',root/'build')
+        shutil.copy2('build/PukeVRHands072.exe',root/'build')
         shutil.copytree('frame_input',root/'frame_input')
         subprocess.run([str(root/'PukeVRInput.exe'),'--check-runtime'],check=True,timeout=15)
         subprocess.run([str(root/'PukeVR.exe'),'--check-paths'],check=True,timeout=15)
+        info=json.loads((root/'path_check.json').read_text(encoding='utf-8'))
+        assert info['steam_build'] in (27263398,27430232)
+        from game_paths import EXE_NAME
+        bad=root/EXE_NAME
+        bad.write_bytes(b'MZ')
+        env=dict(os.environ, PUKEVR_GAME_DIR=str(root))
+        result=subprocess.run([str(root/'PukeVR.exe'),'--check-paths'],env=env,timeout=15)
+        assert result.returncode==2 and json.loads((root/'path_check.json').read_text(encoding='utf-8'))['steam_build'] is None
+        print('PASS packaged launcher identifies build',info['steam_build'],'and rejects invalid image')
         with patch.multiple(boot,ROOT=td,OUT=str(root/'out'),PAD_FLAG=str(root/'pad_on'),MODE_FILE=str(root/'out/mode'),TIMELINE=str(root/'out/timeline')):
+            retry=boot.Boot()
+            with patch.object(retry,'_launch_once',return_value=False) as attempt,patch.object(retry._stop,'wait') as wait:
+                retry.run()
+                assert attempt.call_count==2
+                wait.assert_called_once_with(2.0)
+                assert sum('retrying once' in msg for msg in retry._lines)==1
+            cancel=boot.Boot()
+            with patch.object(cancel,'kill_game',side_effect=cancel._stop.set),patch.object(cancel,'write_flags') as flags:
+                cancel.run()
+                flags.assert_not_called()
+                assert not cancel._game and not cancel._pre
+            print('PASS single retry and shutdown during startup')
+            with patch.dict(os.environ,PUKEVR_GAME_DIR=str(root)),patch.object(boot.Boot,'kill_game') as kill:
+                invalid=boot.Boot()
+                invalid.run()
+                invalid.stop()
+                kill.assert_not_called()
+                assert not invalid._game and not invalid._pre
             b=boot.Boot(say=print)
             b._pre=subprocess.Popen([sys.executable,'-c','import time;time.sleep(45)'])
             try:

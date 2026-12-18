@@ -6,8 +6,15 @@ import os
 import time
 import win32gui as gui
 
-
-
+def monitor_mode(pad,base,hud):
+    # Draw publishes the presentation state before the headset's two-second
+    # camera debounce. Keep compatibility with older producers during startup.
+    mode=pad.u32(base,3840)
+    if mode in (1,2,3):return mode
+    if pad.u32(base,1032)==1:return 3
+    if (pad.u32(base,1024) in (5,7) or pad.u32(base,536)==1 or
+            pad.u32(base,552)==1 or os.path.exists(hud)):return 2
+    return 1
 
 class Properties(c.Structure):
     _fields_ = [('flags', wt.DWORD), ('dst', wt.RECT), ('src', wt.RECT),
@@ -21,8 +28,11 @@ def crop(width, height, aspect, optics):
     scale=min(1.,(.98-abs(cx))/sx,(.98-abs(cy))/sy)
     sx*=scale
     sy*=scale
-    return wt.RECT(round(width*(1+cx-sx)/4),round(height*(1-cy-sy)/2),
-                   round(width*(1+cx+sx)/4),round(height*(1-cy+sy)/2))
+    left,top=round(width*(1+cx-sx)/4),round(height*(1-cy-sy)/2)
+    right,bottom=round(width*(1+cx+sx)/4),round(height*(1-cy+sy)/2)
+    if not (0<=left<right<=width//2 and 0<=top<bottom<=height):
+        return wt.RECT(0,0,width//2,height)
+    return wt.RECT(left,top,right,bottom)
 
 
 def projection(pad,base,depth):
@@ -34,7 +44,8 @@ def projection(pad,base,depth):
             if depth>.05:
                 cx-=pad.f32(base,92)*mx/depth
                 cy-=pad.f32(base,96)*my/depth
-            return mx,my,cx,cy
+            if math.isfinite(cx) and math.isfinite(cy) and max(abs(cx),abs(cy))<.95:
+                return mx,my,cx,cy
     return .695,.690,.169,.184
 
 
@@ -57,6 +68,8 @@ class Desktop:
         self.layout = None
 
     def close(self):
+        self.layout=None
+        self.source=0
         if self.thumb.value:
             c.windll.dwmapi.DwmUnregisterThumbnail(self.thumb)
             self.thumb = c.c_void_p()
@@ -64,7 +77,7 @@ class Desktop:
             if gui.IsWindow(self.overlay):gui.DestroyWindow(self.overlay)
             self.overlay = 0
 
-    def preview(self, hwnd):
+    def preview(self, hwnd, movie=False):
         dwm = c.windll.dwmapi
         if not self.overlay:
             # Non-activating, click-through tool window. WGC still reads the game HWND.
@@ -85,12 +98,13 @@ class Desktop:
             return
         size=wt.SIZE()
         hr=dwm.DwmQueryThumbnailSourceSize(self.thumb,c.byref(size))
-        if hr or min(size.cx,size.cy)<32:
+        if hr:raise OSError(hr,'DwmQueryThumbnailSourceSize')
+        if min(size.cx,size.cy)<32:
             self.hide()
             return
-        region=crop(size.cx,size.cy,w/h,self.optics)
+        region=wt.RECT(0,0,size.cx//2,size.cy) if movie else crop(size.cx,size.cy,w/h,self.optics)
         layout=(x,y,w,h,size.cx,size.cy,region.left,region.top,region.right,region.bottom)
-        if layout==self.layout:return
+        if layout==self.layout and gui.IsWindowVisible(self.overlay):return
         gui.SetWindowPos(self.overlay,0,x,y,w,h,0x14)
         props=Properties(31,wt.RECT(0,0,w,h),region,255,True,True)
         hr=dwm.DwmUpdateThumbnailProperties(self.thumb,c.byref(props))
@@ -102,21 +116,31 @@ class Desktop:
     def poll(self,base):
         now=time.monotonic()
         if now<self.next:return
-        self.next=now+.06
+        self.next=now+.016
+        # Use physical pixels for both the game client and the DWM thumbnail.
+        # Restore the input thread's coordinates before it routes clicks.
+        dpi=getattr(c.windll.user32,'SetThreadDpiAwarenessContext',None)
+        old=None
         try:
+            if dpi:
+                dpi.restype=c.c_void_p
+                old=dpi(c.c_void_p(-4))
             gui.PumpWaitingMessages()
-            hwnd=self.pad._game_window()
-            # Menu Slate is already drawn once across the whole window.
-            if not hwnd or not gui.IsWindowVisible(hwnd) or gui.IsIconic(hwnd) or not (
-                    self.pad.u32(base,536)==1 or self.pad.u32(base,552)==1 or os.path.exists(self.hud)):
+            mode=monitor_mode(self.pad,base,self.hud)
+            if mode==1:
                 self.hide()
                 return
-            if self.source and (hwnd!=self.source or not gui.IsWindow(self.overlay)):
+            hwnd=self.pad._game_window()
+            if not hwnd or not gui.IsWindowVisible(hwnd) or gui.IsIconic(hwnd):
+                self.hide()
+                return
+            if self.overlay and (hwnd!=self.source or not gui.IsWindow(self.overlay)):
                 self.close()
-                self.source=0
-                self.layout=None
             self.optics=projection(self.pad,base,self.depth)
-            self.preview(hwnd)
+            self.preview(hwnd,mode==3)
         except Exception as exc:
-            self.next=now+2
+            self.next=now+.2
+            self.close()
             self.pad.log('desktop preview unavailable '+repr(exc))
+        finally:
+            if old:dpi(c.c_void_p(old))

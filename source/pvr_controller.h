@@ -39,6 +39,7 @@ struct PvrControllerManager
     bool        aimValid[2];
     XrPosef     aimPose[2];
     float       triggerValue[2];
+    bool handGrip[2];
     bool        triggerDown[2];
     bool        triggerClicked[2];
     bool        lastTriggerDown[2];
@@ -318,6 +319,7 @@ inline void PvrPollControllers(XrSession session, XrSpace baseSpace, XrTime disp
         g_pvrCtrl.buttonBClicked[h] = false;
         g_pvrCtrl.navUpClicked[h] = g_pvrCtrl.navDownClicked[h] = false;
         g_pvrCtrl.triggerValue[h] = 0;
+        g_pvrCtrl.handGrip[h]=false;
         g_pvrCtrl.triggerDown[h] = g_pvrCtrl.buttonADown[h] = g_pvrCtrl.buttonBDown[h] = false;
         g_pvrCtrl.thumbstick[h] = {};
         g_pvrCtrl.aimValid[h] = false;
@@ -377,6 +379,7 @@ inline void PvrPollControllers(XrSession session, XrSpace baseSpace, XrTime disp
         g_pvrCtrl.buttonAClicked[h] = false;
         g_pvrCtrl.buttonBClicked[h] = false;
 
+        g_pvrCtrl.handGrip[h]=useFrame && (frame.buttons & (1u<<(14+h)));
         // 1. Trigger
         if (p_xrGetActionStateFloat) {
             XrActionStateGetInfo asgi = { XR_TYPE_ACTION_STATE_GET_INFO };

@@ -1,15 +1,19 @@
+#define PVR_HEAD_SHM_NAME "Local\\pukevr_test_board"
 #include "pukevr.cpp"
 #include <assert.h>
+#include "test_board_raster.h"
 static int draws;
-static float widths[2], heights[2];
-static void record(void*, const void*, const void* input, const void*, int, TIntervalI32)
+static float widths[2*tileCount], heights[2*tileCount];
+static RasterProbe* probe=nullptr;
+static void record(void*, const void*, const void* input, const void* batches, int first, TIntervalI32)
 {
-    assert(draws < 2);
+    assert(draws < 2*tileCount);
     const float* matrix = (const float*)((const BYTE*)input + SPI_MATRIX);
+    if(probe)probe->draw(matrix,((const SF_View*)batches)->data[first].clip->scissor.value,draws);
     widths[draws] = matrix[0];
     heights[draws++] = matrix[5];
 }
-static void check(int w, int h, bool same, int load, int expected)
+static void check(int w, int h, bool same, int load, int expected, SF_View* view=nullptr)
 {
     alignas(16) BYTE in[SPI_SIZE] = {};
     *(void**)(in + SPI_ELEMENTS) = in;
@@ -19,14 +23,190 @@ static void check(int w, int h, bool same, int load, int expected)
     rect[2] = w; rect[3] = h;
     float* matrix = (float*)(in + SPI_MATRIX);
     matrix[0] = 2.f / w; matrix[5] = -2.f / h;
+    matrix[12]=-1; matrix[13]=matrix[15]=1;
     draws = 0;
-    detour_SlatePass(nullptr, nullptr, in, nullptr, 0, {0, 100});
+    detour_SlatePass(nullptr, nullptr, in, view, 0, {0, 100});
     assert(draws == expected);
     if (expected == 1) assert(widths[0] == 2.f/w && heights[0] == -2.f/h);
-    else assert(widths[0] < 2.f/w && widths[1] < 2.f/w);
+    else if(!view) assert(widths[0] < 2.f/w && widths[1] < 2.f/w);
 }
-int main()
+static void check_scene_entry(SF_View* view)
 {
+    HANDLE section=CreateFileMappingA(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,
+                                      PVR_HEAD_SHM_SIZE,PVR_HEAD_SHM_NAME);
+    assert(section && GetLastError()!=ERROR_ALREADY_EXISTS);
+    auto base=world_view();
+    assert(base);
+    auto room=spatialControl(base);
+    head_attach_slow();
+    assert(g_headView && g_ap);
+    MEMORY_BASIC_INFORMATION info={};
+    assert(VirtualQuery(g_headView,&info,sizeof(info)) && info.Protect==PAGE_READONLY);
+    float q[]={0,0,0,1},p[]={0,1.5f,0};
+    pvr_mode_write(world_view(),1);
+    g_lastM00=.695f;
+    auto bus=touchBus(room);
+    UiLayout ui={},shown={};
+    ui.add(.4f,.4f,.6f,.6f,7);
+    ui.arrange();
+    for(int i=0;i<100;i++){
+        auto now=GetTickCount64();
+        pvr_ap_publish(g_ap,1,now,q,p,0);
+        room->screen=Match;
+        gameUI(room)->send(ui,now);
+        check(2560,1440,true,1,2,view);
+        assert(bus->layoutTime && bus->anchor.valid && !(bus->layoutSeq&1));
+        assert(shownUI(room)->get(shown,GetTickCount64()) && shown.buttons[0].id==7);
+        assert(shown.activeCount()==1 && shown.fullPage && shown.panels[3].t==0);
+        room->screen=Normal;
+        check(2560,1440,true,1,2,view);
+        assert(!bus->layoutTime && bus->layoutSeq==4*(i+1));
+    }
+    puts("PASS 100 scene entries, shared full page and layout reset with read-only head pose");
+    room->screen=Match;
+    gameUI(room)->send(ui,GetTickCount64());
+    check(2560,1440,true,1,2,view);
+    // Simulate the producer being halfway through publishing the next UI scan.
+    InterlockedIncrement(&gameUI(room)->seq);
+    check(2560,1440,true,1,2,view);
+    assert(!bus->layoutTime);
+    InterlockedIncrement(&gameUI(room)->seq);
+    check(2560,1440,true,1,2,view);
+    assert(bus->layoutTime);
+    puts("PASS stable display and suppressed touch during a concurrent layout write");
+    auto before=bus->geometry;
+    check(2560,1440,true,1,2,view);
+    assert(bus->geometry==before);
+    float away[]={0,1,0,0};
+    pvr_ap_publish(g_ap,1,GetTickCount64(),away,p,0);
+    check(2560,1440,true,1,0,view);
+    assert(!bus->layoutTime);
+    pvr_ap_publish(g_ap,1,GetTickCount64(),q,p,0);
+    check(2560,1440,true,1,2,view);
+    assert(bus->layoutTime && bus->geometry!=before);
+    puts("PASS hidden panel invalidates touch, unchanged geometry stays stable");
+    for(int film=0;film<2;film++){
+        g_film=film;
+        if(!film)pvr_ap_publish(g_ap,1,GetTickCount64()-500,q,p,0);
+        check(2560,1440,true,1,2,view);
+        assert(!bus->layoutTime && !(bus->layoutSeq&1));
+        g_film=0;
+        auto now=GetTickCount64();
+        pvr_ap_publish(g_ap,1,now,q,p,0);
+        gameUI(room)->send(ui,now);
+        check(2560,1440,true,1,2,view);
+        assert(bus->layoutTime);
+    }
+    puts("PASS touch invalidation and recovery after pose loss and cinema");
+    SF_Zone mask={{800,100},{1660,100},{810,960},{1670,960},0};
+    SF_Clip masked={};masked.stencil={&mask,1,1};
+    SF_Batch batch={};batch.clip=&masked;batch.next=-1;
+    SF_View popup={&batch,1};
+    check(2560,1440,true,1,2,&popup);
+    assert(bus->layoutTime && mask.tl.x==800 && masked.stencil.data==&mask);
+    ui.fullPage=true;ui.arrange();gameUI(room)->send(ui,GetTickCount64());
+    check(2560,1440,true,1,2,&popup);
+    assert(shownUI(room)->get(shown,GetTickCount64()) && shown.activeCount()==1);
+    ui.fullPage=false;ui.grouped=false;ui.arrange();
+    gameUI(room)->send(ui,GetTickCount64());
+    check(2560,1440,true,1,2,view);
+    gameUI(room)->send(ui,GetTickCount64()-260);
+    check(2560,1440,true,1,2,view);
+    assert(!bus->layoutTime);
+    puts("PASS masked popup, full menu, expired layout and unmodified game stencil");
+    g_origPlayerView=[](void*,FVec3*,FRot*){};
+    nativeProject=[](void*,const void*,FVec3*,FVec3*){return false;};
+    room->supported=room->enabled=1;
+    room->dir[2]=-1;
+    room->time=GetTickCount64();
+    FVec3 source={},direction={};
+    assert(glassProject(room,nullptr,&source,&direction));
+    assert(direction.X==1 && bus->rayTime>=room->time);
+    room->enabled=0;
+    assert(!glassProject(room,nullptr,&source,&direction));
+    puts("PASS controller glass ray and native fallback with read-only head pose");
+    RasterProbe raster;
+    probe=&raster;
+    for(int e=0;e<2;e++){
+        g_haveProjEye[e]=1;
+        g_projEye[e][0]=e?.695405:.694679;g_projEye[e][5]=e?.690674:.690297;
+        g_projEye[e][8]=e?-.156352:.154837;g_projEye[e][9]=e?.188194:.183891;
+    }
+    int frames=0;
+    for(int width:{1280,2560,3840}){
+        g_fullW=width;g_fullH=width*9/16;
+        raster.resize(width,g_fullH);
+        for(float bottom:{200.f/2160,450.f/2160}){
+            ui.dialogueBottom=bottom;ui.arrange();
+            float edge=ui.panels[0].b,cut=edge*g_fullH,w=(float)width,h=(float)g_fullH;
+            SF_Clip strip={},body={};
+            strip.scissor={{{0,0},{w,0},{0,cut},{w,cut},1},1};
+            body.scissor={{{0,cut},{w,cut},{0,h},{w,h},1},1};
+            SF_Batch pair[2]={};pair[0].clip=&strip;pair[0].next=1;pair[1].clip=&body;pair[1].next=-1;
+            SF_View independent={pair,2};
+            Sleep(180);
+            for(int phase=0;phase<2;phase++)for(int turn=-3;turn<=3;turn++){
+                float a=turn*.081f,b=turn*.096f;
+                float head[]={sinf(a)*sinf(b),sinf(a)*cosf(b),cosf(a)*sinf(b),cosf(a)*cosf(b)};
+                float pos[]={turn*.017f,1.5f+turn*.012f,turn*.015f};
+                auto now=GetTickCount64();
+                gameUI(room)->send(ui,now);
+                pvr_ap_publish(g_ap,1,now,head,pos,0);
+                if(!phase){
+                    raster.begin(edge);
+                    check(width,g_fullH,true,1,4,&independent);
+                    assert(shownUI(room)->get(shown,GetTickCount64()) && shown.activeCount()==2);
+                    raster.verify(turn==0);frames++;
+                    continue;
+                }
+                raster.begin(-edge);
+                check(width,g_fullH,true,1,2,view);
+                assert(shownUI(room)->get(shown,GetTickCount64()) && shown.activeCount()==1 && shown.fullPage);
+                raster.verify(turn==0);frames++;
+                // A clipped draw slips in while the popup fades. Without a hold
+                // this would reintroduce the seam for one frame.
+                if(turn==0){
+                    probe=nullptr;
+                    auto id=bus->geometry;
+                    now=GetTickCount64();gameUI(room)->send(ui,now);pvr_ap_publish(g_ap,1,now,head,pos,0);
+                    check(width,g_fullH,true,1,2,view);
+                    check(width,g_fullH,true,1,2,&independent);
+                    assert(bus->geometry==id && shownUI(room)->get(shown,GetTickCount64()) && shown.fullPage);
+                    probe=&raster;
+                }
+            }
+        }
+    }
+    probe=nullptr;
+    printf("PASS D3D11 WARP stereo clipping, continuous coin and frame, %d frames at 720p/1440p/2160p\n",frames);
+    CloseHandle(section);
+}
+int wmain(int argc, wchar_t** argv)
+{
+    SetErrorMode(SEM_NOGPFAULTERRORBOX);
+    assert(monitorMode(true,false,false,false,Normal,false)==1);
+    assert(monitorMode(true,false,false,false,Opening,true)==1);
+    assert(monitorMode(true,false,false,false,Match,false)==2);
+    assert(monitorMode(true,false,false,false,Normal,true)==2);
+    assert(monitorMode(true,false,true,false,Normal,false)==2);
+    assert(monitorMode(true,true,true,true,Ending,true)==3);
+    assert(monitorMode(false,true,true,false,Match,true)==1);
+    puts("PASS desktop single-view policy for menu, early match, camera, movie and mono");
+    assert(!gameBuildFor(0) && gameBuildFor(0x8ed99cff)->steam==27430232 && gameBuildFor(0xe5534ab5)->steam==27263398);
+    if(argc==2){
+        HANDLE file=CreateFileW(argv[1],GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,0,nullptr);
+        assert(file!=INVALID_HANDLE_VALUE);
+        HANDLE image=CreateFileMappingW(file,nullptr,PAGE_READONLY|SEC_IMAGE_NO_EXECUTE,0,0,nullptr);
+        assert(image);
+        auto base=(const BYTE*)MapViewOfFile(image,FILE_MAP_READ,0,0,0);
+        assert(base);
+        auto build=verifiedBuild(base);
+        assert(build);
+        printf("PASS read-only game image, Steam build %lu\n",build->steam);
+        UnmapViewOfFile(base);
+        CloseHandle(image);
+        CloseHandle(file);
+    }
     g_origSlatePass = record; g_hudDup = 1;
     g_fullW = 3840; g_fullH = 2160;
     g_stereoOn = 0;
@@ -39,4 +219,93 @@ int main()
     g_fullW = 2560; g_fullH = 1440;
     check(2560,1440,true,1,2);
     puts("PASS viewport stereo, native widget size and draw count");
+    FVec3 v=toGame({0,0,-1},{0,90,0});
+    assert(fabs(v.X)<1e-6 && fabs(v.Y-1)<1e-6);
+    FVec3 h=toGame({.2f,-.15f,-.35f},{0,0,0});
+    assert(fabs(h.X-.35)<1e-6 && fabs(h.Y-.2)<1e-6 && fabs(h.Z+.15)<1e-6);
+    // Unclipped batches must acquire an eye-specific scissor. Existing clips
+    // are copied before transformation and must stay inside the same eye.
+    SF_Batch batches[2]={};
+    SF_Clip clip={};clip.scissor.set=1;
+    clip.scissor.value={{0,0},{2560,0},{0,1440},{2560,1440},1};
+    batches[0].next=1;batches[1].clip=&clip;batches[1].next=-1;
+    SF_View view={batches,2};
+    RoomBoard panel;float q[]={0,0,0,1},p[]={0,0,0};
+    panel.place(q,p,1.6f,16.f/9);
+    float turned[]={0,.3826834f,0,.9238795f};
+    BYTE input[SPI_SIZE]={};
+    for(int i=0;i<2;++i){
+        BoardEye e;e.setup(panel,turned,p,i,0,0,0,1,1,0,0);
+        void *out,*ov;
+        assert(sf_build_eye(input,&view,0,0,0,0,0,2560,1440,i,&out,&ov,&e));
+        auto data=((SF_View*)ov)->data;
+        for(int j=0;j<2;++j){
+            auto z=data[j].clip->scissor;
+            assert(z.set && z.value.tl.x>=i*1280 && z.value.br.x<=(i+1)*1280);
+        }
+    }
+    panel.center={0,0,0};
+    for(auto tile:tiles)for(int i=0;i<2;i++){
+        auto region=tile.plane(panel,16.f/9);
+        BoardEye map;
+        map.setup(region,q,p,i,0,0,0,1,1,0,0);
+        void *out,*ov;
+        assert(sf_build_eye(input,&view,0,0,0,0,0,2560,1440,i,&out,&ov,&map,&tile));
+        for(int k=0;k<2;k++){
+            auto z=((SF_View*)ov)->data[k].clip->scissor.value;
+            assert(z.tl.x>=1280*i && z.br.x<=1280*(i+1));
+            assert(z.br.x>z.tl.x && z.br.y>z.tl.y);
+            if(tile.t==0)
+                assert(fabsf(z.br.x-z.tl.x-640.f*tile.width/tile.z)<2.1f);
+            else assert(z.br.x-z.tl.x<1100);
+        }
+    }
+    puts("PASS split tile clip bounds in both eyes");
+    UiLayout sparse={};
+    sparse.arrange();
+    assert(!independent_panels(&view,0,sparse,2560,1440));
+    SF_Clip top=clip,body=clip;
+    top.scissor.value={{900,30},{1650,30},{900,160},{1650,160},1};
+    body.scissor.value={{900,600},{1650,600},{900,850},{1650,850},1};
+    SF_Batch separate[2]={batches[0],batches[1]};
+    separate[0].clip=&body;separate[1].clip=&top;
+    SF_View isolated={separate,2};
+    assert(independent_panels(&isolated,0,sparse,2560,1440));
+    {
+        auto layout=sparse;
+        fit_panels(layout,&isolated,0,2560,1440);assert(layout.activeCount()==5);
+        layout.groupBody();fit_panels(layout,&isolated,0,2560,1440);assert(layout.activeCount()==2);
+        SF_Clip coin=top;
+        coin.scissor.value={{290,175},{480,175},{290,300},{480,300},1};
+        separate[1].clip=&coin;
+        fit_panels(layout,&isolated,0,2560,1440);
+        assert(layout.activeCount()==1 && layout.fullPage && layout.panels[3].t==0);
+        separate[1].clip=&top;
+        layout=sparse;layout.fullPage=true;layout.arrange();fit_panels(layout,&isolated,0,2560,1440);
+        assert(layout.activeCount()==1 && !layout.panels[0].active());
+        puts("PASS clipped coin and forced full page stay intact, separate HUD regions still split");
+    }
+    for(int side=0;side<2;side++){
+        int hits[]={0,0};
+        for(auto tile:sparse.panels){
+            BoardEye eye;
+            eye.setup(tile.plane(panel,16.f/9),q,p,side,0,0,0,.69f,.69f,0,0);
+            void *out=nullptr,*ov=nullptr;
+            int start;
+            assert(sf_build_eye(input,&isolated,0,0,0,0,0,2560,1440,side,&out,&ov,&eye,&tile,&start));
+            if(!out){assert(start<0);continue;}
+            for(int k=start;k>=0;k=((SF_View*)ov)->data[k].next)++hits[k];
+        }
+        assert(hits[0]==1 && hits[1]==1);
+    }
+    assert(separate[0].next==1 && separate[1].next==-1);
+    BoardEye hidden={};
+    hidden.t.z=-1;
+    SF_Zone behind=clip.scissor.value;
+    board_clip(behind,hidden,2560,1440,1,true);
+    assert(behind.tl.x==behind.br.x && behind.tl.y==behind.br.y);
+    puts("PASS each bounded batch submitted once per eye, no behind-camera scissor");
+    assert(!batches[0].clip && clip.scissor.value.br.x==2560);
+    puts("PASS native glass vector and stereo clip isolation");
+    check_scene_entry(&view);
 }

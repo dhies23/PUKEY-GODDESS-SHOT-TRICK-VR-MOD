@@ -37,6 +37,8 @@
 #include "pvr_controller.h"
 #include "wgc_capture.h"
 #include "pukevr_head.h"   // head-tracking contract shared with the injected consumer
+#include "spatial_ui.h"
+#include "cinema_widgets.h"
 #include "pvr_applied.h"   // "the pose the game rendered this frame with", read back here
 #include "uipipe_head.h"   // GPU shared-texture pipe & mode coordination
 #include "pvr_aim_state.h" // gaze reticle & dwell click state
@@ -57,6 +59,7 @@
 // Right-stick turn offset, published to the gamepad helper: movement must rotate
 // by (head + turnYaw - controlYaw).  Without turnYaw the stick walked wrong as soon
 // as the player turned with the right stick.
+static bool introScreen=false;
 static float s_turnYawPublished = 0.0f;
 // Only the physical stick drives mouse deltas. Never feed headset motion back
 // into the engine. Retain subpixel travel for slow adjustments near a target.
@@ -406,8 +409,11 @@ static const int kPanelLogicalH = 576;
 
 const uint32_t kPanelW = 1920;   // 16:9, 1.6 x 0.9 m quad: ~30 px/deg at 1.3 m, i.e.
 const uint32_t kPanelH = 1080;   // the headset's own angular resolution across the panel
+static bool g_windowPanel = false;
+static uint32_t maxSwapW=0,maxSwapH=0;
 
 struct PanelSwap {
+    uint32_t width=kPanelW,height=kPanelH; // GPU output, independent of the fixed GDI fallback
     bool             enabled   = false;  // asked for and switched on by the env override
     bool             prepared  = false;  // swapchain + texture + GDI surface are up
 
@@ -699,7 +705,27 @@ float3 SrgbToLinear(float3 c)
 float4 PSMain(VSOut i) : SV_Target
 {
     float2 uv = lerp(g_uvRect.xy, g_uvRect.zw, i.uv);
-    float4 s  = Src.Sample(Samp, uv);
+    float4 s;
+    if (g_flags.z != 0) {
+        uint w,h;
+        Src.GetDimensions(w,h);
+        float2 size=float2(w,h);
+        float2 start=round(g_uvRect.xy*size), end=round(g_uvRect.zw*size);
+        if (all(end-start==float2(g_flags.zw))) {
+            s=Src.Load(int3(int2(start)+int2(i.pos.xy),0));
+        } else {
+            // Bias magnification toward texel centres without overshoot. The
+            // sampler's texture clamp alone does not protect the SBS seam.
+            float2 p=uv*size-.5;
+            float2 f=frac(p);
+            float2 amount=.65*saturate(float2(g_flags.zw)/(end-start)-1)*2;
+            p+=min(1,amount)*(smoothstep(0,1,f)-f);
+            uv=clamp(p+.5,start+.5,end-.5)/size;
+            s=Src.SampleLevel(Samp,uv,0);
+        }
+    } else {
+        s=Src.SampleLevel(Samp,uv,0);
+    }
     float alpha = 1.0;
     if (g_flags.y != 0)
     {
@@ -955,8 +981,9 @@ bool DrawQuad(Blitter& b, ID3D11RenderTargetView* rtv, ID3D11DepthStencilView* d
     memcpy(params.uvRect, uvRect, sizeof(params.uvRect));
     params.flags[0] = (dstIsSrgb && !b.srvIsSrgb) ? 1u : 0u;
     params.flags[1] = panelAlpha ? 1u : 0u;
-    params.flags[2] = 0;
-    params.flags[3] = 0;
+    const bool eyeCrop=uvRect[0]>0 || uvRect[2]<1;
+    params.flags[2] = eyeCrop ? (unsigned)w : 0;
+    params.flags[3] = eyeCrop ? (unsigned)h : 0;
     if (reticle) {
         memcpy(params.reticle, reticle, sizeof(params.reticle));
     } else {
@@ -1541,9 +1568,12 @@ bool GetSystemAndRequirements()
     }
 
     XrSystemProperties sp;
+    maxSwapW=maxSwapH=0;
     memset(&sp, 0, sizeof(sp));
     sp.type = XR_TYPE_SYSTEM_PROPERTIES;
     if (XR_SUCCEEDED(p_xrGetSystemProperties(g.instance, g.system, &sp))) {
+        maxSwapW=sp.graphicsProperties.maxSwapchainImageWidth;
+        maxSwapH=sp.graphicsProperties.maxSwapchainImageHeight;
         LogLine("system '%s' vendor=%u maxSwapchain=%ux%u", sp.systemName, sp.vendorId,
                 sp.graphicsProperties.maxSwapchainImageWidth,
                 sp.graphicsProperties.maxSwapchainImageHeight);
@@ -1921,8 +1951,10 @@ bool CreateSpace()
     return false;
 }
 
+#include "white_gloves.h"
 void DestroyColorSwap()
 {
+    gloves.release();
     if (g.color.views) {
         const uint32_t n = g.color.imageCount * 2u;
         for (uint32_t i = 0; i < n; ++i) {
@@ -2093,6 +2125,7 @@ bool CreateColorSwapchain(int64_t format, uint32_t w, uint32_t h)
         return false;
     }
 
+    g.color.imageCount = count; // allow release of partially created views on retry
     for (uint32_t i = 0; i < count; ++i) {
         for (uint32_t eye = 0; eye < 2; ++eye) {
             D3D11_RENDER_TARGET_VIEW_DESC rd = {};
@@ -2112,7 +2145,6 @@ bool CreateColorSwapchain(int64_t format, uint32_t w, uint32_t h)
         }
     }
     free(images);
-    g.color.imageCount = count;
     LogLine("color swapchain: %ux%u %s arraySize=2 images=%u",
             w, h, FormatName(format), count);
     return true;
@@ -2176,6 +2208,7 @@ bool CreateDepthSwapchain(int64_t format, uint32_t w, uint32_t h)
         return false;
     }
 
+    g.depth.imageCount = count;
     for (uint32_t i = 0; i < count; ++i) {
         for (uint32_t eye = 0; eye < 2; ++eye) {
             D3D11_DEPTH_STENCIL_VIEW_DESC dd = {};
@@ -2195,7 +2228,6 @@ bool CreateDepthSwapchain(int64_t format, uint32_t w, uint32_t h)
         }
     }
     free(images);
-    g.depth.imageCount = count;
     LogLine("depth swapchain: %ux%u %s arraySize=2 images=%u",
             w, h, FormatName(format), count);
     return true;
@@ -2519,6 +2551,11 @@ static ID3D11Texture2D* ResolveSharedTex(SharedTexCache& c, uint32_t idx, uint64
     return tex;
 }
 
+static bool closeMenu(){return g_windowPanel && !introScreen;}
+static float menuWidth(){return introScreen?2.72f:closeMenu()?.76f:1.92f;}
+static float menuHeight(){return menuWidth()*9/16;}
+static UiHit menuFinger;
+static bool menuTap=false;
 static void EnsurePanelAnchor(PanelSwap& p)
 {
     const bool fileReanchor =
@@ -2543,9 +2580,10 @@ static void EnsurePanelAnchor(PanelSwap& p)
     p.anchorOrigin[2] = static_cast<float>(hz);
 
     memset(&p.anchor, 0, sizeof(p.anchor));
-    p.anchor.position.x  = static_cast<float>(hx + fx * 1.80);
-    p.anchor.position.y  = static_cast<float>(hy - 0.05);
-    p.anchor.position.z  = static_cast<float>(hz + fz * 1.80);
+    const double distance=closeMenu()?.49:1.80;
+    p.anchor.position.x  = static_cast<float>(hx + fx * distance);
+    p.anchor.position.y  = static_cast<float>(hy - (closeMenu()?.085:.05));
+    p.anchor.position.z  = static_cast<float>(hz + fz * distance);
     p.anchor.orientation.x = 0.0f;
     p.anchor.orientation.y = static_cast<float>(sin(yaw * 0.5));
     p.anchor.orientation.z = 0.0f;
@@ -2553,13 +2591,8 @@ static void EnsurePanelAnchor(PanelSwap& p)
     p.anchorAtMs  = nowPanelMs;
     p.anchorValid = true;
 
-    LogLine("panel: ANCHORED in the room at (%.3f, %.3f, %.3f) m facing yaw %+.1f deg, "
-            "size 1.920x1.080 m -> %.0f deg x %.0f deg at 1.80 m.  It stays there when the "
-            "head turns; create B:\\vr demon\\panel_reanchor to place it again.",
-            static_cast<double>(p.anchor.position.x), static_cast<double>(p.anchor.position.y),
-            static_cast<double>(p.anchor.position.z), yaw * 57.29577951308232,
-            2.0 * 57.29577951308232 * atan(0.96 / 1.80),
-            2.0 * 57.29577951308232 * atan(0.54 / 1.80));
+    LogLine("panel: ANCHORED yaw %.1f distance %.2f width %.2f height %.2f",
+            yaw*57.29577951308232,distance,menuWidth(),menuHeight());
 }
 
 // Acquires an image (uploading the picture into it the first time) and fills the quad.
@@ -2930,7 +2963,7 @@ static float ProbeWorldLuma(ID3D11Texture2D* src)
     return g_worldLuma;
 }
 
-bool PreparePanel()
+bool PreparePanel(int sourceWidth,int sourceHeight)
 {
     PanelSwap& p = g.panel;
 
@@ -2953,13 +2986,24 @@ bool PreparePanel()
     ci.usageFlags  = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
     ci.format      = format;
     ci.sampleCount = 1;
-    ci.width       = kPanelW;
-    ci.height      = kPanelH;
+    if(g_windowPanel && sourceWidth>=int(kPanelW) && sourceHeight>=int(kPanelH)){
+        const uint32_t width=sourceWidth>3840?3840:sourceWidth;
+        const uint32_t height=sourceHeight>2160?2160:sourceHeight;
+        if(width<=maxSwapW && height<=maxSwapH){p.width=width;p.height=height;}
+    }
+    ci.width       = p.width;
+    ci.height      = p.height;
     ci.faceCount   = 1;
     ci.arraySize   = 1;      // a quad layer sees one image, not one per eye
     ci.mipCount    = 1;
 
     XrResult r = p_xrCreateSwapchain(g.session, &ci, &p.handle);
+    if(XR_FAILED(r) && (p.width!=kPanelW || p.height!=kPanelH)){
+        LogLine("[quality] window panel %ux%u declined (%d), retrying 1080p",p.width,p.height,(int)r);
+        ci.width=p.width=kPanelW;ci.height=p.height=kPanelH;
+        p.handle=XR_NULL_HANDLE;
+        r=p_xrCreateSwapchain(g.session,&ci,&p.handle);
+    }
     if (XR_FAILED(r)) {
         p.handle = XR_NULL_HANDLE;
         SetErr("panel: xrCreateSwapchain(%s %ux%u) -> %s (%d)", FormatName(format),
@@ -3083,7 +3127,7 @@ bool PreparePanel()
     p.prepared = true;
     LogLine("panel: swapchain %ux%u %s images=%u | texture %ux%u B8G8R8A8_UNORM "
             "| quad pose(head-relative) size=1.600x0.900 m at 1.300 m eye=BOTH layer #2",
-            kPanelW, kPanelH, FormatName(format), p.imageCount,
+            p.width, p.height, FormatName(format), p.imageCount,
             kPanelW, kPanelH);
 
     _snprintf_s(p.summary, sizeof(p.summary), _TRUNCATE,
@@ -3091,7 +3135,7 @@ bool PreparePanel()
                 "quad anchored at the wearer's eye height, identity orientation, "
                 "size=1.600x0.900 m (16:9) at 1.300 m, eyeVisibility=BOTH | own swapchain, "
                 "appended after the main layer",
-                kPanelW, kPanelH, FormatName(format), p.imageCount, kPanelW, kPanelH);
+                p.width, p.height, FormatName(format), p.imageCount, kPanelW, kPanelH);
     return true;
 }
 
@@ -3305,8 +3349,9 @@ void UploadPanelBits(ID3D11Texture2D* dst)
     if (!dst || !g.context || !p.bits) return;
 
     const UINT rowPitch = kPanelW * 4u;
+    const D3D11_BOX dib={0,0,0,kPanelW,kPanelH,1};
     if (!p.swz) {
-        g.context->UpdateSubresource(dst, 0, nullptr, p.bits, rowPitch, 0);
+        g.context->UpdateSubresource(dst, 0, &dib, p.bits, rowPitch, 0);
         return;
     }
     const unsigned char* src = static_cast<const unsigned char*>(p.bits);
@@ -3319,7 +3364,7 @@ void UploadPanelBits(ID3D11Texture2D* dst)
         d[2] = s[0];
         d[3] = s[3];
     }
-    g.context->UpdateSubresource(dst, 0, nullptr, p.swz, rowPitch, 0);
+    g.context->UpdateSubresource(dst, 0, &dib, p.swz, rowPitch, 0);
 }
 
 // Rolls the frame interval measurement forward by one frame.  Called for every
@@ -3393,8 +3438,8 @@ static bool UpdatePanelGaze(PanelSwap& p, float reticleOut[4])
             const double hz = oz + t * fz - static_cast<double>(p.anchor.position.z);
             const double um = hx * ux + hz * uz;
             const double vm = hy;
-            normU = 0.5f + static_cast<float>(um / 1.92);
-            normV = 0.5f - static_cast<float>(vm / 1.08);
+            normU = 0.5f + static_cast<float>(um / menuWidth());
+            normV = 0.5f - static_cast<float>(vm / menuHeight());
             if (normU >= 0.0f && normU <= 1.0f && normV >= 0.0f && normV <= 1.0f) {
                 isHit = true;
                 hitX = static_cast<int>(normU * static_cast<float>(kPanelW));
@@ -3405,6 +3450,17 @@ static bool UpdatePanelGaze(PanelSwap& p, float reticleOut[4])
         }
     }
 
+    static ULONGLONG touchAt=0;
+    static UiHit pressedButton;
+    auto age=GetTickCount64()-touchAt;
+    if(menuTap){pressedButton=menuFinger;touchAt=GetTickCount64();age=0;}
+    if(age<95 && !introScreen)menuFinger=pressedButton;
+    if(menuFinger.id){
+        frameControls.navigation=false;
+        normU=menuFinger.u;normV=menuFinger.v;
+        hitX=int(normU*kPanelW);hitY=int(normV*kPanelH);
+        isHit=usingController=true;
+    }
     if(frameControls.navigation) isHit=false;
     const double nowMs = QpcMs();
     float dwellProgress = 0.0f;
@@ -3421,11 +3477,11 @@ static bool UpdatePanelGaze(PanelSwap& p, float reticleOut[4])
         p.lastHitX = hitX;
         p.lastHitY = hitY;
 
-        // Manual Click Only: NO auto dwell click!
-        if (manualClicked) {
+        if (menuTap || (manualClicked && age>=240)) {
+            if(!menuTap)pressedButton={};
             p.clickCount++;
             dwellProgress = 1.0f;
-            LogLine("[vr_ui] panel ray click #%u at (%d, %d)",
+            LogLine("[vr_ui] panel click #%u at (%d, %d)",
                     p.clickCount, hitX, hitY);
         }
 
@@ -3439,7 +3495,7 @@ static bool UpdatePanelGaze(PanelSwap& p, float reticleOut[4])
         p.lastHitX = -1;
         p.lastHitY = -1;
         // When navigating the menu with thumbstick (ray off-panel), Button A still confirms via Enter.
-        if (manualClicked) {
+        if (manualClicked && age>=240) {
             PvrSendKeyPress(VK_RETURN, g.cfg.sourceWindow);
             LogLine("[vr_ui] MANUAL CONTROLLER BUTTON A -> VK_RETURN (off-panel confirm)");
         }
@@ -3455,7 +3511,7 @@ static bool UpdatePanelGaze(PanelSwap& p, float reticleOut[4])
         }
         pvr_aim_publish(pvr_aim_at(g.headView), frameControls.navigation ? 0u : 1u, isHit ? 1 : 0,
                         hitX, hitY, dwellProgress, p.clickCount, GetTickCount64(), normU, normV,
-                        stickX, stickY, btnMask);
+                        stickX, stickY, btnMask,pressedButton.id);
     }
     return isHit;
 }
@@ -3474,7 +3530,6 @@ static unsigned long long g_panelResolveFail = 0;
 
 // Acquires a panel image, refreshes via GPU shared UI (preferred) or GDI fallback,
 // releases the image and fills in the quad layer.
-static bool g_windowPanel = false;
 
 bool SubmitPanelLayer(XrCompositionLayerQuad* out)
 {
@@ -3584,7 +3639,7 @@ bool SubmitPanelLayer(XrCompositionLayerQuad* out)
             EnsureSourceSrv(g.panelBlit, uiSrc, dstSrgb)) {
             static const float kFullUv[4] = { 0.0f, 0.0f, 1.0f, 1.0f };
             if (DrawQuad(g.panelBlit, p.imageRtvs[index], nullptr, kFullUv,
-                         static_cast<int>(kPanelW), static_cast<int>(kPanelH),
+                         static_cast<int>(p.width), static_cast<int>(p.height),
                          dstSrgb, gazeHit ? panelReticle : nullptr, !g_windowPanel)) {
                 gpuDrew = true;
                 if (!p.gpuSharedUsed) {
@@ -3642,8 +3697,8 @@ bool SubmitPanelLayer(XrCompositionLayerQuad* out)
     out->subImage.swapchain    = p.handle;
     out->subImage.imageRect.offset.x      = 0;
     out->subImage.imageRect.offset.y      = 0;
-    out->subImage.imageRect.extent.width  = static_cast<int32_t>(kPanelW);
-    out->subImage.imageRect.extent.height = static_cast<int32_t>(kPanelH);
+    out->subImage.imageRect.extent.width  = static_cast<int32_t>(p.gpuSharedUsed?p.width:kPanelW);
+    out->subImage.imageRect.extent.height = static_cast<int32_t>(p.gpuSharedUsed?p.height:kPanelH);
     out->subImage.imageArrayIndex = 0;
     if (p.hudMode) {
         // HUD: the pose was computed and validated in the frame loop.  Nothing is located
@@ -3654,8 +3709,8 @@ bool SubmitPanelLayer(XrCompositionLayerQuad* out)
         out->size.height = g_hudH;
     } else {
         out->pose                  = p.anchor;
-        out->size.width            = 1.92f;    // 16:9 at 1920x1080 -> 1.92 x 1.08 m at 1.80 m
-        out->size.height           = 1.08f;    // (63 deg x 38 deg, centred straight ahead)
+        out->size.width=menuWidth();
+        out->size.height=menuHeight();
     }
 
     p.submits++;
@@ -3787,7 +3842,19 @@ bool PanelDumpToFile(const wchar_t* path)
     return ok;
 }
 
-bool CreateSwapchains()
+// Keep native SBS pixels when the runtime recommendation would discard
+// detail. Bound extra allocation for very large desktops and low-end HMDs.
+static uint32_t EyeExtent(uint32_t recommended,uint32_t source,uint32_t maxLeft,
+                          uint32_t maxRight,uint32_t systemLimit)
+{
+    if(!recommended || !maxLeft || !maxRight || !systemLimit)return recommended;
+    uint32_t limit=recommended+recommended/4;
+    for(auto cap:{maxLeft,maxRight,systemLimit,2560u})if(cap<limit)limit=cap;
+    if(source>limit)source=limit;
+    return source>recommended?source:recommended;
+}
+
+bool CreateSwapchains(int sw,int sh)
 {
     int64_t* formats = nullptr;
     uint32_t formatCount = 0;
@@ -3805,10 +3872,7 @@ bool CreateSwapchains()
     const bool haveDepth = PickDepthFormat(formats, formatCount, &depthFormat);
     free(formats);
 
-    // The recommended size of view 0 is used for both slices; a single
-    // two-slice swapchain then covers both eyes.
-    uint32_t w = 0;
-    uint32_t h = 0;
+    uint32_t w=0,h=0,baseW=0,baseH=0;
     {
         XrViewConfigurationView vcv[2];
         for (int i = 0; i < 2; ++i) {
@@ -3823,25 +3887,29 @@ bool CreateSwapchains()
                    ResultName(r), static_cast<int>(r));
             return false;
         }
-        w = vcv[0].recommendedImageRectWidth;
-        h = vcv[0].recommendedImageRectHeight;
-        if (vcv[1].recommendedImageRectWidth != w || vcv[1].recommendedImageRectHeight != h) {
-            LogLine("note: view 1 recommends %ux%u, using view 0's %ux%u for both slices",
-                    vcv[1].recommendedImageRectWidth, vcv[1].recommendedImageRectHeight, w, h);
+        baseW=w=vcv[0].recommendedImageRectWidth;
+        baseH=h=vcv[0].recommendedImageRectHeight;
+        if(g.cfg.mode==xrp::Mode::Stereo_SBS && !g.sbsQuad && sw>=2 && sh>0){
+            w=EyeExtent(w,(sw+1)/2,vcv[0].maxImageRectWidth,vcv[1].maxImageRectWidth,maxSwapW);
+            h=EyeExtent(h,sh,vcv[0].maxImageRectHeight,vcv[1].maxImageRectHeight,maxSwapH);
         }
+        LogLine("[quality] capture %dx%d, recommended %ux%u, requested per eye %ux%u",sw,sh,baseW,baseH,w,h);
     }
     if (w == 0 || h == 0) {
         SetErr("the runtime reported a recommended eye size of %ux%u", w, h);
         return false;
     }
 
-    if (!CreateColorSwapchain(colorFormat, w, h)) return false;
-
-    if (haveDepth && g.depthLayerEnabled) {
-        if (!CreateDepthSwapchain(depthFormat, w, h)) return false;
-    } else {
-        LogLine("Depth submission disabled or no supported format - "
-                "creating no depth swapchain, colours only");
+    const bool needDepth=haveDepth && g.depthLayerEnabled;
+    auto create=[&](){
+        return CreateColorSwapchain(colorFormat,w,h) && (!needDepth || CreateDepthSwapchain(depthFormat,w,h));
+    };
+    if(!create()){
+        if(w==baseW && h==baseH)return false;
+        LogLine("[quality] %ux%u failed, retrying recommended eye size %ux%u",w,h,baseW,baseH);
+        DestroyDepthSwap();DestroyColorSwap();g_lastError[0]=0;
+        w=baseW;h=baseH;
+        if(!create())return false;
     }
     return true;
 }
@@ -4332,6 +4400,7 @@ void PublishHeadPose(XrTime displayTime)
         if (g.headMapTried) return;
         g.headMapTried = true;
         if (pvr_head_create(&g.headMap, &g.headView)) {
+            memset(spatialControl(g.headView),0,sizeof(SpatialControl));
             pvr_mode_write(g.headView, 0u);
             LogLine("head shm: %s created (%u bytes reserved, frame=%u bytes)",
                     PVR_HEAD_SHM_NAME, PVR_HEAD_SHM_SIZE, static_cast<unsigned>(sizeof(PvrHeadFrame)));
@@ -4414,6 +4483,202 @@ void PublishHeadPose(XrTime displayTime)
     }
 }
 
+static void prepareHands(SpatialControl* room,bool playing,bool menu) {
+    menuFinger={};menuTap=false;
+    gloves.count=0;
+    static HANDLE cups=CreateEventW(nullptr,TRUE,FALSE,PVR_SELECTION_NAME);
+    bool visible=(playing || menu) && room && g.headQNowValid && g.headPosValid && g.fovKnown && g_pvrCtrl.ready;
+    static bool wasSelecting=false;
+    bool choosing=playing && visible && room->supported && cups && WaitForSingleObject(cups,0)==WAIT_OBJECT_0;
+    if(choosing!=wasSelecting){
+        // Changing input modes must not move a world anchor.
+        LogLine("[glass] selection=%d",choosing);
+        wasSelecting=choosing;
+    }
+    bool selecting=choosing &&
+        (!room->stickTime || GetTickCount()-(DWORD)room->stickTime>600);
+    RoomPoint hand={},dir={};
+    bool aim=false;
+    int pointer=g_pvrCtrl.activeHand;
+    // A light pull lets the other hand take over before confirmation.
+    if(g_pvrCtrl.triggerValue[0]>.12f && g_pvrCtrl.triggerValue[1]<.1f && g_pvrCtrl.aimValid[0]) pointer=0;
+    if(g_pvrCtrl.triggerValue[1]>.12f && g_pvrCtrl.triggerValue[0]<.1f && g_pvrCtrl.aimValid[1]) pointer=1;
+    static Finger fingers[2];
+    static FingerFilter filtering[2];
+    static ULONGLONG lastTap=0;
+    auto bus=room?touchBus(room):nullptr;
+    ULONGLONG now=GetTickCount64();
+    FingerPacket packet={};
+    unsigned tracked=visible && readFingers(packet,now)?packet.valid:0;
+    static unsigned previous=~0u;
+    if(previous!=tracked){
+        LogLine("[hands] SteamVR mask=%u levels=%d,%d",tracked,packet.hand[0].level,packet.hand[1].level);
+        previous=tracked;
+    }
+    UiLayout ui={};
+    UiHit focus={};
+    int focusHand=-1;
+    bool nearUI=false;
+    RoomPoint beamStart={},beamEnd={};
+    bool canTouch=visible && !room->status && room->screen==(menu?Normal:Match) && (g_pvrCtrl.aimValid[0] || g_pvrCtrl.aimValid[1]);
+    DWORD geometry=0;
+    static DWORD lastGeometry=0;
+    RoomBoard anchor={};
+    float aspect=0;
+    if(canTouch && menu){
+        auto& p=g.panel;
+        auto pos=p.anchor.position;
+        anchor={true,{pos.x,pos.y,pos.z},{cosf(p.anchorYaw),0,-sinf(p.anchorYaw)},{0,1,0}};
+        aspect=16.f/9;
+        canTouch=gameUI(room)->get(ui,now) && ui.count;
+        memset(ui.panels,0,sizeof(ui.panels));
+        ui.panels[0]={0,0,1,1,0,0,0,menuWidth(),0};
+    }else if(canTouch){
+        canTouch=false;
+        for(int attempt=0;attempt<3;attempt++){
+            LONG serial=bus->layoutSeq;
+            if(serial&1)continue;
+            MemoryBarrier();
+            anchor=bus->anchor;aspect=bus->aspect;
+            geometry=bus->geometry;
+            auto stamp=bus->layoutTime;
+            bool live=shownUI(room)->get(ui,now);
+            MemoryBarrier();
+            if(serial!=bus->layoutSeq)continue;
+            const auto checked=GetTickCount64();
+            canTouch=live && ui.count && anchor.valid && aspect>0 && checked>=stamp && checked-stamp<110 && stamp;
+            break;
+        }
+    }
+    for(int j=0;j<2;j++)if(!canTouch || geometry!=lastGeometry || !g_pvrCtrl.aimValid[j])fingers[j]=Finger{};
+    lastGeometry=geometry;
+    for(int h=0;visible && h<2;++h){
+        if(!g_pvrCtrl.aimValid[h])continue;
+        auto p=g_pvrCtrl.aimPose[h];
+        float inv[]={-p.orientation.x,-p.orientation.y,-p.orientation.z,p.orientation.w};
+        auto axis=[&](RoomPoint v){return v.view(inv).view(g.headQNow);};
+        RoomPoint origin=RoomPoint{p.position.x-g.headPos[0],p.position.y-g.headPos[1],
+                                  p.position.z-g.headPos[2]}.view(g.headQNow);
+        RoomPoint back=axis({0,0,1});
+        bool active=selecting && h==pointer;
+        auto target=(tracked&(1u<<h))?packet.hand[h]:basicFingers(g_pvrCtrl.triggerValue[h],g_pvrCtrl.handGrip[h]);
+        auto handPose=filtering[h].update(target,now);
+        RoomPoint indexTip=GloveDraw::fingertip(handPose,h);
+        if(active){aim=true;hand=origin+axis(indexTip);dir=back*(-1);}
+        RoomPoint handBase={p.position.x,p.position.y,p.position.z};
+        RoomPoint tip=handBase+indexTip.view(inv);
+        bool contact=false;
+        if(canTouch && pointingFinger(handPose.curl[1],g_pvrCtrl.triggerValue[h])){
+            float u=0,v=0;
+            bool tap=fingers[h].sample(anchor,aspect,tip,now,u,v,contact,ui.panels,&ui);
+            auto button=contact?ui.hit(u,v):nullptr;
+            tap=fingers[h].onButton(button?button->id:0,tap,ui.panels);
+            if(!button)contact=false;
+            if(contact){
+                if(!nearUI || (tap && now-lastTap>300)){
+                    focus.id=button->id;focus.u=u;focus.v=v;focusHand=h;
+                    nearUI=true;
+                }
+                if(tap && now-lastTap>300){
+                    lastTap=now;
+                    if(menu)menuTap=true;
+                    else {
+                        InterlockedIncrement(&bus->tapSeq);
+                        bus->u=u;bus->v=v;bus->tapId=button->id;bus->tapTime=now;
+                        bus->tapGeometry=geometry;
+                        InterlockedIncrement(&bus->tapSeq);
+                    }
+                    PvrTriggerHaptic(g.session,h,.026f,.38f);
+                    LogLine("[touch] hand=%d button=%u uv=%.3f %.3f",h,button->id,u,v);
+                }
+            }
+        }else fingers[h]=Finger{};
+        if(canTouch && !menu && !choosing && !nearUI && pointer==h){
+            // Keep the projected cursor fixed while the index curls to click.
+            auto start=handBase+RoomPoint{h?.00324f:-.00324f,-.003f,-.03f}.view(inv);
+            if(focus.cast(ui,anchor,aspect,start,RoomPoint{0,0,-1}.view(inv))){
+                focusHand=h;
+                beamStart=origin+axis(indexTip);
+                beamEnd=(focus.point+RoomPoint{-g.headPos[0],-g.headPos[1],-g.headPos[2]}).view(g.headQNow);
+            }
+        }
+        gloves.hand(origin,axis({1,0,0}),axis({0,1,0}),back,h,handPose,active && !contact,active && room->hovered,contact);
+    }
+    if(nearUI || now-lastTap<180)aim=false;
+    if(menu)menuFinger=focus;
+    if(focus.id){
+        if(!nearUI)gloves.beam(beamStart,beamEnd);
+        gloves.cornerMarks(ui,anchor,aspect,focus,{g.headPos[0],g.headPos[1],g.headPos[2]},g.headQNow);
+    }
+    static unsigned lastId=0;
+    static ULONGLONG buzz=0;
+    if(lastId!=focus.id && focus.id && now-buzz>110){
+        PvrTriggerHaptic(g.session,focusHand,.012f,.13f);
+        buzz=now;
+    }
+    lastId=focus.id;
+    if(room){
+        auto cursor=pointerUI(room);
+        InterlockedIncrement(&cursor->seq);
+        cursor->id=menu?0:focus.id;cursor->u=focus.u;cursor->v=focus.v;cursor->tick=now;
+        bus->pointerGeometry=geometry;
+        InterlockedIncrement(&cursor->seq);
+        InterlockedIncrement(&room->seq);
+        room->enabled=aim;
+        room->time=GetTickCount64();
+        memcpy(room->hand,&hand,12);memcpy(room->dir,&dir,12);
+        InterlockedIncrement(&room->seq);
+    }
+}
+#ifdef PVR_VALIDATE_EYES
+// Diagnostic builds only. Compare centre pixels before hands are drawn. No
+// screenshots are written and release builds never stall for a GPU readback.
+static void ValidateEye(ID3D11RenderTargetView* target,UINT eye,const xrp::EyeCrop& crop){
+    static UINT n[2]={};
+    if(!g.panel.modeSwitched || !g.blit.srvTex || ++n[eye]>870 || n[eye]%145)return;
+    constexpr UINT side=512;
+    if(crop.width!=g.color.width || crop.height!=g.color.height || crop.width<side || crop.height<side)return;
+    ID3D11Resource* output=nullptr;
+    target->GetResource(&output);
+    if(!output)return;
+    ID3D11Texture2D* cpu[2]={};
+    D3D11_MAPPED_SUBRESOURCE rows[2]={};
+    D3D11_TEXTURE2D_DESC src={};g.blit.srvTex->GetDesc(&src);
+    D3D11_TEXTURE2D_DESC d={};d.Width=d.Height=side;d.ArraySize=d.MipLevels=d.SampleDesc.Count=1;
+    d.Usage=D3D11_USAGE_STAGING;d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+    const bool rgba=g.color.format==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || g.color.format==DXGI_FORMAT_R8G8B8A8_UNORM;
+    for(UINT i=0;i<2;i++){
+        d.Format=i?(DXGI_FORMAT)g.color.format:src.Format;
+        if(FAILED(g.device->CreateTexture2D(&d,nullptr,&cpu[i])))break;
+        UINT x=(g.color.width-side)/2+(i?0:crop.x),y=(g.color.height-side)/2;
+        D3D11_BOX box={x,y,0,x+side,y+side,1};
+        g.context->CopySubresourceRegion(cpu[i],0,0,0,0,i?output:g.blit.srvTex,i?eye:0,&box);
+    }
+    if(cpu[1] && src.Format==DXGI_FORMAT_B8G8R8A8_UNORM &&
+       SUCCEEDED(g.context->Map(cpu[0],0,D3D11_MAP_READ,0,&rows[0])) &&
+       SUCCEEDED(g.context->Map(cpu[1],0,D3D11_MAP_READ,0,&rows[1]))){
+        int worst=0,diff=0,edges[2]={};
+        for(UINT y=0;y<side;++y){
+            BYTE* a=(BYTE*)rows[0].pData+rows[0].RowPitch*y;
+            BYTE* b=(BYTE*)rows[1].pData+rows[1].RowPitch*y;
+            for(UINT x=0;x<side;x++,a+=4,b+=4){
+                for(int k=0;k<3;k++){
+                    int delta=abs(int(a[k])-int(b[rgba?2-k:k]));
+                    if(delta>worst)worst=delta;
+                    diff+=delta;
+                }
+                if(x){edges[0]+=abs(int(a[1])-a[-3]);edges[1]+=abs(int(b[1])-b[-3]);}
+            }
+        }
+        LogLine("[pixel-check] eye=%u frame=%u rgb_max=%d sum=%d green_edges=%d/%d",eye,n[eye],worst,diff,edges[0],edges[1]);
+    }
+    for(int i=0;i<2;i++)if(cpu[i]){
+        if(rows[i].pData)g.context->Unmap(cpu[i],0);
+        cpu[i]->Release();
+    }
+    output->Release();
+}
+#endif
 void RenderOneFrame()
 {
     XrFrameWaitInfo fwi;
@@ -4488,9 +4753,42 @@ void RenderOneFrame()
     }
     PublishHeadPose(fs.predictedDisplayTime);
 
+    auto room=g.headView?spatialControl(g.headView):nullptr;
+    bool cinema=room && room->status && g.panel.modeSwitched;
+    bool intro=room && useTheatre((ScreenKind)room->screen) && !g.panel.modeSwitched && g_windowPanel;
+    if(intro!=introScreen){introScreen=intro;g.panel.anchorValid=false;}
+    static bool lastCinema=false;
+    static bool screenPlaced=false;
+    static XrPosef screenPose;
+    if(lastCinema!=cinema) {
+        LogLine("[cinema] screen=%ld active=%d",room?room->screen:0,cinema);
+        lastCinema=cinema;screenPlaced=false;
+        if(room) InterlockedIncrement(&room->center);
+    }
+    if(room && g.panel.modeSwitched && PvrGetFileAttributes(pvr_path("panel_reanchor"))!=INVALID_FILE_ATTRIBUTES){
+        PvrDeleteFile(pvr_path("panel_reanchor"));
+        InterlockedIncrement(&room->center);
+        screenPlaced=false;
+    }
+    if(cinema && !screenPlaced && g.headQNowValid && g.headPosValid) {
+        RoomBoard screen;
+        screen.place(g.headQNow,g.headPos,3.2f,16.f/9);
+        float yaw=atan2f(-screen.right.z,screen.right.x);
+        screenPose.orientation={0,sinf(yaw*.5f),0,cosf(yaw*.5f)};
+        screenPose.position={screen.center.x,screen.center.y,screen.center.z};
+        screenPlaced=true;
+    }
     // Poll VR controllers every frame
     PvrPollControllers(g.session, g.space, fs.predictedDisplayTime, p_xrLocateSpace, g.panel.modeSwitched, g.cfg.sourceWindow);
 
+    bool menuHands=closeMenu() && g.cfg.mode==xrp::Mode::Stereo_SBS && !g.panel.modeSwitched && g.panel.enabled && g.panel.prepared &&
+        !g.panel.disabled && !g.sbsQuad && g_back[0].prepared && g_back[1].prepared &&
+        g.headQNowValid && g.headPosValid && room && room->screen==Normal && !room->status &&
+        PvrGetFileAttributes(pvr_path("panel_world"))==INVALID_FILE_ATTRIBUTES &&
+        PvrGetFileAttributes(pvr_path("ui_frame"))==INVALID_FILE_ATTRIBUTES;
+    if(menuHands)EnsurePanelAnchor(g.panel);
+    prepareHands(room,!cinema && g.panel.modeSwitched,menuHands);
+    menuHands=menuHands && gloves.count>0;
     // Movement telemetry: says whether a stick push actually became a key event, and to
     // which window it went.  Without it "the stick does nothing" cannot be split into
     // "no input reached us" vs "the game ignored the synthetic key".
@@ -4642,6 +4940,14 @@ void RenderOneFrame()
     }
 
     xrp::ComputeEyeCrops(g.cfg.mode, srcW, srcH, crops);
+    static int loggedW=0,loggedH=0,loggedState=-1;
+    const int state=cinema?2:g.panel.modeSwitched?1:0;
+    if(loggedW!=srcW || loggedH!=srcH || loggedState!=state){
+        LogLine("[quality] %s source %dx%d, L %dx%d R %dx%d -> %ux%u per eye, panel %ux%u",
+            cinema?"cinema":state?"play":"menu",srcW,srcH,crops[0].width,crops[0].height,
+            crops[1].width,crops[1].height,g.color.width,g.color.height,g.panel.width,g.panel.height);
+        loggedW=srcW;loggedH=srcH;loggedState=state;
+    }
 
     bool drew = false;
     for (uint32_t eye = 0; eye < 2; ++eye) {
@@ -4703,6 +5009,14 @@ void RenderOneFrame()
                         uiWsrc, uiHsrc, eye);
             }
         }
+#ifdef PVR_VALIDATE_EYES
+        ValidateEye(rtv,eye,crops[eye]);
+#endif
+        if(menuHands){
+            const float transparent[4]={};
+            g.context->ClearRenderTargetView(rtv,transparent);
+        }
+        gloves.draw(g.device,g.context,rtv,g.color.width,g.color.height,g.fov[eye],g.headToEye[eye]);
     }
     g.context->Flush();
 
@@ -5110,7 +5424,7 @@ void RenderOneFrame()
         // and rotating the title camera there would just be confusing.
         // Gameplay horizontal stick owns camera yaw; menu uses discrete navigation.
         // right_stick_nav is an explicit override for in-world selection screens.
-        const bool turnActive = g.panel.modeSwitched &&
+        const bool turnActive = !cinema && g.panel.modeSwitched &&
             PvrGetFileAttributes(pvr_path("right_stick_nav")) == INVALID_FILE_ATTRIBUTES;
         const float rawX = (turnActive && g_pvrCtrl.ready) ? g_pvrCtrl.thumbstick[1].x : 0.0f;
         const float dz = 0.15f;
@@ -5316,6 +5630,7 @@ void RenderOneFrame()
             // leave the "the user asked for this" flags alone; modeSwitched records the
             // shape and vr_mode.txt is now written only by the GUI.
             g.panel.modeSwitched = true;
+            if(room) InterlockedIncrement(&room->center);
             const bool byCamera = autoPlayAllowed && !wasWantPlay;
             SwitchToGameplay();
             panelLive = false;
@@ -5344,7 +5659,7 @@ void RenderOneFrame()
             g.panel.anchorValid  = false;
             panelLive = g.panel.enabled && g.panel.prepared && !g.panel.disabled && !g.sbsQuad;
             menuMode = (haveBackdrop && !g.panel.modeSwitched);
-            LogLine("[shape] menu switch (%s): re-placing the panel 1.80 m ahead",
+            LogLine("[shape] menu switch (%s): re-placing the panel",
                     byCamera ? "automatic - the camera returned to the menu pose"
                              : "explicit mode file");
         }
@@ -5364,7 +5679,7 @@ void RenderOneFrame()
     XrCompositionLayerQuad bd[2];
     memset(bd, 0, sizeof(bd));
     bool bdOk[2] = { false, false };
-    if (menuMode) {
+    if (menuMode && !introScreen) {
         SetPhase("backdrop-0");
         bdOk[0] = SubmitBackdrop(0, &bd[0]);
         SetPhase("backdrop-1");
@@ -5396,11 +5711,27 @@ void RenderOneFrame()
     uint32_t outCount = 0;
     if (bdOk[0]) outLayers[outCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&bd[0]);
     if (bdOk[1]) outLayers[outCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&bd[1]);
-    if (!menuMode) {
+    // A single undistorted eye shared by both eyes. LOCAL stays fixed while
+    // the viewer looks around, and the authored camera drives only the movie.
+    if (cinema && screenPlaced && !menuMode && layerOk && proj.viewCount==2) {
+        quad.type=XR_TYPE_COMPOSITION_LAYER_QUAD;
+        quad.space=g.space;
+        quad.eyeVisibility=XR_EYE_VISIBILITY_BOTH;
+        quad.subImage=pv[0].subImage;
+        quad.pose=screenPose;
+        quad.size={5.12f,2.88f};
+        outLayers[outCount++]=reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad);
+    } else if (!menuMode) {
         if (layerOk && layers[0]) outLayers[outCount++] = layers[0];
         if (layerOk && layers[1]) outLayers[outCount++] = layers[1];
     }
     if (panelOk) outLayers[outCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&panelLayer);
+    // The menu quad already contains the game. Layer only the stereo gloves over it.
+    if(menuMode && menuHands && panelOk && layerOk && proj.viewCount==2 && outCount<4){
+        proj.layerFlags=XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+        for(int e=0;e<2;e++){pv[e].pose=g.views[e].pose;pv[e].next=nullptr;}
+        outLayers[outCount++]=reinterpret_cast<const XrCompositionLayerBaseHeader*>(&proj);
+    }
 
     if (haveBackdrop && panelLive && (!g.modeLogged || g.modeLast != menuMode)) {        g.modeLogged = true;
         g.modeLast = menuMode;
@@ -5461,7 +5792,7 @@ void RenderOneFrame()
                     static_cast<double>(panelLayer.pose.position.z),
                     static_cast<double>(panelLayer.size.width),
                     static_cast<double>(panelLayer.size.height),
-                    kPanelW, kPanelH, FormatName(g.panel.format), g.panel.imageCount,
+                    g.panel.width, g.panel.height, FormatName(g.panel.format), g.panel.imageCount,
                     kPanelW, kPanelH, g.panel.hudDraws);
         }
     }
@@ -5755,7 +6086,7 @@ bool Init(const Config& cfg)
         g_lastError[0] = 0;
     }
 
-    if (!CreateSwapchains())            return FailInit();
+    if (!CreateSwapchains(wgc::Width(),wgc::Height()))return FailInit();
 
     // The HUD panel is an optional second layer.  A panel that cannot be created
     // leaves the screen working, so it is reported and skipped rather than failing
@@ -5767,7 +6098,7 @@ bool Init(const Config& cfg)
     g.usingSharedScene = false;
     g.panel.enabled = PanelSwitchedOn(cfg.panelEnabled);
     if (g.panel.enabled) {
-        if (!PreparePanel()) {
+        if (!PreparePanel(wgc::Width(),wgc::Height())) {
             const char* why = g_lastError;
             LogLine("panel requested but not created (%s) - continuing without it", why);
             DestroyPanel();

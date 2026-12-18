@@ -16,7 +16,7 @@ def runtime_dll():
 
 def test_controls(root):
     try:
-        return subprocess.call([str(Path(root)/'build/frame_input_probe.exe'), '30'],
+        return subprocess.call([str(Path(root)/'build/PukeVRHands072.exe'), '30'],
             cwd=root, env=dict(os.environ, PUKEVR_OPENVR_DLL=runtime_dll()))
     except (OSError, ValueError, KeyError, TypeError) as error:
         print('SteamVR input unavailable:', error)
@@ -44,7 +44,7 @@ def start_frame(root, parent, say, seconds=86400, retry=False):
         dll = runtime_dll()
         (root / 'log').mkdir(exist_ok=True)
         with (root / 'log/frame.log').open('ab' if retry else 'wb') as out:
-            proc = subprocess.Popen([str(root / 'build/frame_input_probe.exe'),
+            proc = subprocess.Popen([str(root / 'build/PukeVRHands072.exe'),
                 '--bridge', str(seconds), str(parent)], cwd=root,
                 env=dict(os.environ, PUKEVR_OPENVR_DLL=str(dll)),
                 stdout=out, stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW)

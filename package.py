@@ -1,10 +1,12 @@
 from pathlib import Path
 import hashlib,json,zipfile
+import win32api
 root=Path(__file__).resolve().parent
 release=root/'release'
 base=root/'vendor'/'PukeVR-0.6.3-Universal-VR.zip'
 assert hashlib.sha256(base.read_bytes()).hexdigest()=='8bd0505a691580e00e7f8edcf17781775b9e51535a99fceb6acae05a79c58d17'
-stage=release/'PukeVR-0.6.3-Universal-VR'
+version=(root/'VERSION').read_text().strip()
+stage=release/f'PukeVR-{version}-Universal-VR'
 release.mkdir(exist_ok=True)
 files={}
 with zipfile.ZipFile(base) as z:
@@ -13,17 +15,27 @@ with zipfile.ZipFile(base) as z:
   if n.startswith(('licenses/vgamepad/', 'licenses/third_party/ViGEm')):continue
   if n.startswith(('licenses/','build/','out/')) or n=='game_look':
    files[n]=z.read(name)
-for n in ['frame_runtime.py','vr_boot.py','game_paths.py','play.py','test_controls.bat','test_frame.bat','build/test_universal.exe','build/check_runtime_profiles.exe','check_openxr.bat','pad_confirm.py','cup_assist.py','pukevr_pad.py','README.md','frame.ini','build/frame_input_probe.exe','build/panelrecv.exe']:
+for n in ['frame_runtime.py','vr_boot.py','game_paths.py','play.py','test_controls.bat','test_frame.bat','build/test_universal.exe','build/check_runtime_profiles.exe','check_openxr.bat','pad_confirm.py','cup_assist.py','pukevr_pad.py','README.md','README.en.md','test_glasses.py','frame.ini','build/PukeVRHands072.exe','build/panelrecv.exe']:
  files[n]=(root/n).read_bytes()
 files['build/pukevr.dll']=(root/'build/pukevr.dll').read_bytes()
 files['build/pukevr_aim.dll']=(root/'build/pukevr_aim.dll').read_bytes()
 files['desktop_view.py']=(root/'desktop_view.py').read_bytes()
+files['test_desktop.py']=(root/'test_desktop.py').read_bytes()
 for f in [*root.glob('source/*.cpp'),*root.glob('source/*.h'),root/'source/third_party/openvr.h',*root.glob('frame_input/*.json')]:
  if f.is_file():files[f.relative_to(root).as_posix()]=f.read_bytes()
-for n in ['PukeVR.exe','PukeVRInput.exe']:files[n]=(root/'build/dist'/n).read_bytes()
+for n in ['PukeVR.exe','PukeVRInput.exe']:
+ exe=root/'build/dist'/n
+ info=win32api.GetFileVersionInfo(str(exe),'\\')
+ for kind in ('FileVersion','ProductVersion'):
+  hi,lo=info[kind+'MS'],info[kind+'LS']
+  actual=f'{hi>>16}.{hi&65535}.{lo>>16}.{lo&65535}'
+  if actual!=version:raise ValueError(f'{n} {kind} {actual} differs from VERSION {version}. Run build_apps.py.')
+ files[n]=exe.read_bytes()
+if f'VERSION = "{version} Universal VR"'.encode() not in files['vr_boot.py']:
+ raise ValueError('Launcher title differs from VERSION')
 files['requirements.txt']=b'pywin32==312\n'
-files['VERSION']=b'0.6.3\n'
-manifest={'version':'0.6.3','edition':'Universal VR','date':'2026-12-13','files':{n:{'size':len(b),'sha256':hashlib.sha256(b).hexdigest()} for n,b in files.items()}}
+files['VERSION']=(version+'\n').encode()
+manifest={'version':version,'edition':'Universal VR','date':'2026-12-18','files':{n:{'size':len(b),'sha256':hashlib.sha256(b).hexdigest()} for n,b in files.items()}}
 files['MANIFEST.json']=json.dumps(manifest,indent=2).encode()
 archive=release/(stage.name+'.zip')
 with zipfile.ZipFile(archive,'w',zipfile.ZIP_DEFLATED) as z:

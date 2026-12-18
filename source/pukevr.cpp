@@ -67,8 +67,11 @@
 #include <stdarg.h>
 #include <math.h>
 #include <float.h>
+#include <atomic>
 
 #include "pukevr_head.h"   // head-tracking contract shared with the OpenXR producer
+#include "spatial_ui.h"
+#include "cinema_widgets.h"
 #include "pvr_applied.h"   // "the pose this frame was rendered with", for reprojection
 #include "uipipe_head.h"   // shared mode coordination (PvrPipeMode)
 
@@ -107,15 +110,7 @@
 #endif
 
 // ---- anchors (game exe RVAs) -------------------------------------------------
-// Re-derived 2026-12-11 22:2x for the Steam update (buildid 27263398, exe replaced
-// 22:17).  Method: the same-version reference engine
-// K:\vr demon\UE_5.8\...\UnrealGame-Win64-Shipping.exe keeps PDB symbols, so each
-// function was resolved there by name and its byte prefix matched into the new game
-// image; GEngine came from the four relocated `mov r64,[rip+disp32]` sites inside
-// Draw that point at it.  Old values: Draw 0x287B350, GEngine 0x899C1C8,
-// Slate 0x31BB800.  tools/find_vtable.py + sym_probe.py document the search.
-static const DWORD RVA_DRAW          = 0x287C3F0; // UGameViewportClient::Draw (654/768 B of the reference body)
-static const DWORD RVA_GENGINE       = 0x89A3348; // UEngine* GEngine (4 consistent rip-relative refs in Draw)
+static const GameBuild* g_build=nullptr;
 static const DWORD OFF_STEREO_DEVICE = 0x1120;    // UEngine::StereoRenderingDevice
 static const DWORD OFF_XR_SYSTEM     = 0x1130;    // UEngine::XRSystem
 
@@ -128,9 +123,37 @@ static const BYTE EXPECTED_PROLOGUE[5] = {0x48, 0x89, 0x5C, 0x24, 0x20};
 // (src/vpslate.py): 24-instruction prefix, 713 further instructions identical,
 // first 24 bytes byte-for-byte equal:
 //   4C 8B DC 55 56 57 41 55 41 56 49 8D AB 48 FE FF FF 48 81 EC 90 02 00 00
-static const DWORD RVA_SLATE_PASS    = 0x31BC900;   // re-derived for buildid 27263398 (was 0x31BB800)
 // entry is: mov r11,rsp / push rbp / push rsi -> 3+1+1 = exactly 5 bytes
 static const BYTE EXPECTED_PROLOGUE_SLATE[5] = {0x4C, 0x8B, 0xDC, 0x55, 0x56};
+static const BYTE playerEntry[]={0x48,0x89,0x5c,0x24,0x10,0x55,0x56,0x41,0x56,0x48,0x8b,0xec};
+static const BYTE cinemaFlag[]={0x8b,0x86,0xb8,4,0,0,0x43,0x8d,0x0c,0x12,0x83,0xe0,0xfd};
+static bool validGlassCall(const BYTE* base,const GameBuild& build){
+    auto call=base+build.glassCall;
+    INT32 displacement;
+    memcpy(&displacement,call+1,sizeof(displacement));
+    return call[0]==0xe8 && call[5]==0x3c && call[6]==1 &&
+        (INT64)build.glassCall+5+displacement==build.project;
+}
+static const GameBuild* verifiedBuild(const BYTE* base){
+    auto dos=(const IMAGE_DOS_HEADER*)base;
+    if(dos->e_magic!=IMAGE_DOS_SIGNATURE || dos->e_lfanew<64 || dos->e_lfanew>4096)return nullptr;
+    auto nt=(const IMAGE_NT_HEADERS*)(base+dos->e_lfanew);
+    auto build=gameBuildFor(nt->FileHeader.TimeDateStamp);
+    if(!build || nt->Signature!=IMAGE_NT_SIGNATURE || nt->FileHeader.Machine!=IMAGE_FILE_MACHINE_AMD64 ||
+       nt->OptionalHeader.SizeOfImage<build->engine+sizeof(void*))return nullptr;
+    if(memcmp(base+build->draw,EXPECTED_PROLOGUE,sizeof(EXPECTED_PROLOGUE)) ||
+       memcmp(base+build->slate,EXPECTED_PROLOGUE_SLATE,sizeof(EXPECTED_PROLOGUE_SLATE)) ||
+       memcmp(base+build->playerView,playerEntry,sizeof(playerEntry)) ||
+       memcmp(base+build->cinema,cinemaFlag,sizeof(cinemaFlag)) || !validGlassCall(base,*build))return nullptr;
+    if(build->steam==27430232){
+        // Slate and the viewport must resolve the same engine singleton.
+        const DWORD load=build->slate+0x63;
+        INT32 displacement;
+        memcpy(&displacement,base+load+3,4);
+        if(nt->OptionalHeader.SizeOfImage!=0x93de000 || (INT64)load+7+displacement!=build->engine)return nullptr;
+    }
+    return build;
+}
 
 // FSlateDrawElementsPassInputs, offsets computed by src/layout_probe.cpp
 // (clang-cl, MSVC x64 ABI) from the 5.8 header; sizeof = 192, alignof = 16.
@@ -223,7 +246,10 @@ static const char* const SLOT_NAME[VT_COUNT] =
 
 static volatile LONG g_calls[VT_COUNT];
 static volatile LONG g_frames = 0;
+static volatile LONG g_film=0, g_movieSignal=0;
+static bool g_knownCinema=false,g_cupSupport=false;
 static volatile LONG g_stereoOn = 0;
+static volatile LONG g_hudDup = 0;
 static void* g_base = NULL;
 
 // first-seen return address per slot (RVA inside the game image) = where it is called from
@@ -314,7 +340,7 @@ static const double kFullTanHalfFovX= 1.0;     // 90 deg horizontal for the *ful
 //  as the game computed it and nothing is written to ViewRotation.
 // =============================================================================
 static HANDLE        g_headMap      = NULL;
-static PvrHeadFrame* g_headView     = NULL;
+static const PvrHeadFrame* g_headView = NULL;
 static DWORD         g_headAttachAt = 0;      // ms of the last OpenFileMappingA attempt
 static DWORD         g_headLogAt    = 0;      // ms of the last [head] line
 static int           g_headPos      = 0;      // pvr_path("head_pos") present (re-read 1/s)
@@ -719,6 +745,7 @@ static void vt_calc_offset(void*, int viewIndex, FRot* rot, float worldToMeters,
     g_offBeforeX = loc->X; g_offBeforeY = loc->Y; g_offBeforeZ = loc->Z;
     if (rot && _finite(rot->Yaw)) g_viewYawBefore = rot->Yaw;
     g_haveOffset = 1;
+    if (g_film) return; // leave the authored camera untouched, including IPD
 
     double w2m = (worldToMeters > 1.0f && worldToMeters < 100000.0f) ? (double)worldToMeters : 100.0;
     double halfIpdUnits = 0.5 * kIpdMeters * w2m;      // 100 units == 1 m
@@ -872,6 +899,10 @@ static FMat44* vt_stereo_projection(const void*, FMat44* out, int viewIndex)
         m[3][3] = 0.0;
     }
 
+    if (g_film) {
+        m[0][0]=1.0; m[1][1]=16.0/9.0;
+        m[2][0]=m[2][1]=0;
+    }
     memcpy((void*)out, m, 16 * sizeof(double));
 
     // ---- diagnostics: keep the last matrix per eye so it can be read back ----
@@ -1043,6 +1074,9 @@ static PFN_PlayerView g_origPlayerView = NULL;
 static void detour_PlayerView(void* self, FVec3* loc, FRot* rot)
 {
     g_origPlayerView(self, loc, rot);
+    if (g_knownCinema && self)
+        g_movieSignal = (((const BYTE*)self)[0x4b8] & 2) != 0;
+    if (g_film) return;
     uint32_t mode = 0;
     if (g_drawDepth || !g_stereoOn || !rot || !g_headView ||
         !pvr_mode_read(g_headView, &mode) || mode == 0) return;
@@ -1101,18 +1135,20 @@ static int install_stereo_device(void* gengine)
     return 1;
 }
 
-// The world channel needs a WRITABLE view of the shared section.  pvr_head_create()'s
-// attach path opens it with FILE_MAP_READ (it only ever consumes the head pose), so
-// writing through g_headView faults the moment uipipe.dll created the section first --
-// an access violation inside Draw, which takes the whole game down with no crash log.
-// This opens a second, read-write view of the same section and never creates it: when
-// uipipe is not loaded yet there is no section and the channel simply stays silent.
+// pvr_head_attach maps g_headView read-only. Draw opens a separate writable
+// view once, then publishes it for the lifetime of the render and input hooks.
+static std::atomic<void*> g_worldView{nullptr};
+static SpatialControl* active_room()
+{
+    void* base = g_worldView.load(std::memory_order_acquire);
+    return base ? spatialControl(base) : nullptr;
+}
+
 static void* world_view(void)
 {
-    static void* s_view = NULL;
     static int   s_tried = 0;
     static ULONGLONG s_nextTry = 0;
-    if (s_view) return s_view;
+    if (void* view = g_worldView.load(std::memory_order_acquire)) return view;
 
     const ULONGLONG now = GetTickCount64();
     if (s_tried && now < s_nextTry) return NULL;
@@ -1121,12 +1157,14 @@ static void* world_view(void)
 
     HANDLE h = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, PVR_HEAD_SHM_NAME);
     if (!h) return NULL;
-    void* v = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+    void* v = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, PVR_HEAD_SHM_SIZE);
     CloseHandle(h);           // the mapped view keeps the section alive
-    s_view = v;
-    if (v) logf("[world] writable view of %s at %p (shape signal channel up)",
-                PVR_HEAD_SHM_NAME, v);
-    return s_view;
+    if (v) {
+        g_worldView.store(v,std::memory_order_release);
+        logf("[world] writable view of %s at %p (shape signal channel up)",
+             PVR_HEAD_SHM_NAME, v);
+    }
+    return v;
 }
 
 // Publishes "the camera has left the title-screen pose" once per frame.  This lives in
@@ -1134,6 +1172,16 @@ static void* world_view(void)
 // deep inside the camera code and any extra work there -- even a log line -- is enough to
 // take the game down, which the A/B build proved.  Here the context is an ordinary
 // per-frame hook and the values are already sitting in file-scope globals.
+static bool cameraAway(){
+    const double dx=g_offBeforeX,dy=g_offBeforeY,dz=g_offBeforeZ-64.;
+    return g_haveOffset && (dx || dy || g_offBeforeZ) &&
+        dx*dx+dy*dy+dz*dz > PVR_WORLD_AWAY_UU*PVR_WORLD_AWAY_UU;
+}
+static LONG monitorMode(bool stereo,bool play,bool dup,bool film,ScreenKind screen,bool away){
+    if(!stereo)return 1;
+    if(film)return 3;
+    return play || dup || screen==Match || screen==PlayerAnimation || (away && !useTheatre(screen)) ? 2 : 1;
+}
 static void publish_world_state(void)
 {
 #ifdef PVR_NO_WORLD
@@ -1166,17 +1214,13 @@ static void publish_world_state(void)
     // boot pose while the title screen is up and only leaves it once the player is really
     // in the world.  Requiring 2 s of continuous displacement makes a single cinematic cut
     // or a menu dissolve incapable of triggering the shape switch.
-    const double dx = g_offBeforeX;
-    const double dy = g_offBeforeY;
-    const double dz = g_offBeforeZ - 64.0;
-
     // (0,0,0) is not a camera pose -- it is what the slot reports for the first frames
     // while the world is still coming up.  Ignoring it keeps load transients from looking
     // like "the player walked away from the title screen".
     if (g_offBeforeX == 0.0 && g_offBeforeY == 0.0 && g_offBeforeZ == 0.0)
         return;
 
-    const bool away = (dx * dx + dy * dy + dz * dz) > (PVR_WORLD_AWAY_UU * PVR_WORLD_AWAY_UU);
+    const bool away = cameraAway();
 
     static ULONGLONG s_awaySince = 0;
     const ULONGLONG nowMs = GetTickCount64();
@@ -1223,6 +1267,43 @@ static void detour_Draw(void* self, void* viewport, void* canvas)
     }
 
     publish_world_state();
+    if (void* base=world_view()) {
+        static FilmGate gate;
+        auto c=spatialControl(base);
+        uint32_t mode=0;
+        bool play=pvr_mode_read(base,&mode) && mode!=0;
+        static ULONGLONG nextScan=0;
+        static ScreenKind screen=Normal;
+        ULONGLONG now=GetTickCount64();
+        if(g_knownCinema && now>=nextScan){
+            nextScan=now+90;
+            UiLayout options={};
+            ScreenKind current=scanScreens((BYTE*)g_base,*g_build,&options,(float)g_fullW,(float)g_fullH);
+            if(play && current==Normal && options.count && options.grouped){
+                current=Match;options.fullPage=true;
+            }
+            if(current==Match || (current==Normal && !play)){
+                if(current==Match)options.arrange();
+                gameUI(c)->send(options,now);
+                static int oldCount=-1;
+                if(oldCount!=(int)options.count){
+                    logf("[controls] live targets=%u",options.count);
+                    oldCount=(int)options.count;
+                }
+            }
+            if(screen!=current) logf("[cinema] viewport=%d",current);
+            screen=current;
+        }
+        c->screen=screen;
+        bool film=updateCinema(gate,play,screen,now);
+        if(film!=!!g_film) logf("[cinema] active=%d signal=%ld screen=%d",film,g_movieSignal,screen);
+        g_film=film;
+        c->status=film;
+        c->supported=g_cupSupport && play && !film;
+        // The headset deliberately waits for camera motion to settle. The
+        // monitor must mask the SBS scene during that wait as well.
+        *desktopState(c)=monitorMode(g_stereoOn!=0,play,g_hudDup!=0,film,screen,cameraAway());
+    }
 
     ++g_drawDepth;
     g_origDraw(self, viewport, canvas);
@@ -1312,14 +1393,64 @@ static BYTE* alloc_near(void* target, SIZE_T size)
     return NULL;
 }
 
+// Only the cursor hit-test used by the glass selector. Every unrelated
+// query uses the original deprojection and never consumes a controller pose.
+using CursorProject=bool (*)(void*,const void*,FVec3*,FVec3*);
+static CursorProject nativeProject;
+static FVec3 toGame(RoomPoint point,FRot rot){
+    double p=rot.Pitch*.0174532925199433,y=rot.Yaw*.0174532925199433,r=rot.Roll*.0174532925199433;
+    double f=-point.z,right=point.x*cos(r)+point.y*sin(r),up=point.y*cos(r)-point.x*sin(r);
+    double forward=f*cos(p)-up*sin(p);
+    return {forward*cos(y)-right*sin(y),forward*sin(y)+right*cos(y),f*sin(p)+up*cos(p)};
+}
+static bool glassProject(void* pc,const void* xy,FVec3* source,FVec3* direction) {
+    RoomPoint h,d;
+    auto room=active_room();
+    if(!g_film && !g_drawDepth && pc && source && direction && g_headView && room &&
+       readHand(room,h,d,GetTickCount64())) {
+        FVec3 pos={};FRot rot={};
+        detour_PlayerView(pc,&pos,&rot);
+        FVec3 offset=toGame(h,rot),v=toGame(d,rot);
+        if(_finite(v.X)&&_finite(v.Y)&&_finite(v.Z)&&_finite(pos.X)&&_finite(pos.Y)&&_finite(pos.Z)){
+            *source={pos.X+100*offset.X,pos.Y+100*offset.Y,pos.Z+100*offset.Z};
+            *direction=v;
+            touchBus(room)->rayTime=GetTickCount64();
+            return true;
+        }
+    }
+    return nativeProject(pc,xy,source,direction);
+}
+static bool installGlassCursor(BYTE* base) {
+    if(!g_knownCinema || !validGlassCall(base,*g_build))return false;
+    BYTE* call=base+g_build->glassCall;
+    BYTE* relay=alloc_near(call,32);
+    if(!relay) return false;
+    LONG_PTR delta=(LONG_PTR)relay-(LONG_PTR)(call+5);
+    if(delta<INT32_MIN || delta>INT32_MAX) {VirtualFree(relay,0,MEM_RELEASE);return false;}
+    nativeProject=(CursorProject)(base+g_build->project);
+    emit_abs_jmp(relay,(void*)glassProject);
+    FlushInstructionCache(GetCurrentProcess(),relay,14);
+    DWORD protect;
+    if(!VirtualProtect(call,5,PAGE_EXECUTE_READWRITE,&protect)) {VirtualFree(relay,0,MEM_RELEASE);return false;}
+    INT32 offset=(INT32)delta;
+    memcpy(call+1,&offset,4);
+    FlushInstructionCache(GetCurrentProcess(),call,5);
+    VirtualProtect(call,5,protect,&protect);
+    return true;
+}
+
 static int install_player_view_hook(void)
 {
-    BYTE* entry = (BYTE*)g_base + 0x02C7CA40;
-    const BYTE expected[] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x55, 0x56, 0x41, 0x56, 0x48, 0x8B, 0xEC};
-    if (memcmp(entry, expected, sizeof(expected)) != 0) {
+    BYTE* entry = (BYTE*)g_base + g_build->playerView;
+    if (memcmp(entry, playerEntry, sizeof(playerEntry)) != 0) {
         logf("[interaction] signature mismatch; query hook disabled");
         return 0;
     }
+    // Same shipping build as the selection helper. Verify SetCinematicMode's
+    // read and mask before sampling the flag on this live PlayerController.
+    BYTE* base=(BYTE*)g_base;
+    g_knownCinema=!memcmp(base+g_build->cinema,cinemaFlag,sizeof(cinemaFlag));
+    logf("[cinema] controller flag verified=%d",g_knownCinema);
     BYTE* storage = alloc_near(entry, 64);
     if (!storage) return 0;
     const LONG_PTR delta = (LONG_PTR)storage - (LONG_PTR)(entry + 5);
@@ -1348,7 +1479,7 @@ static int install_player_view_hook(void)
 
 static int install_hook(void)
 {
-    BYTE* fn = (BYTE*)g_base + RVA_DRAW;
+    BYTE* fn = (BYTE*)g_base + g_build->draw;
     if (memcmp(fn, EXPECTED_PROLOGUE, 5) != 0)
     {
         logf("[hook] FATAL: prologue mismatch at %p: %02X %02X %02X %02X %02X",
@@ -1423,7 +1554,6 @@ static int   g_slateHooked = 0;
 static volatile long g_slateCalls = 0;
 static volatile long g_slateDup = 0;
 static volatile long g_slateProbe = 0;   // 0 = batch-mutation probe not yet run
-static int   g_hudDup = 0;
 
 // Two experiments for the missing HUD glyphs, switchable at runtime so one restart at a
 // choice screen can tell them apart:
@@ -1507,11 +1637,11 @@ typedef char sf_size_check[(sizeof(SF_Clip) == 64 && sizeof(SF_Zone) == 36 &&
 typedef char sf_off_check[(offsetof(SF_Batch, clip) == 56 && offsetof(SF_Batch, nv) == 116 &&
                            offsetof(SF_Batch, next) == 124) ? 1 : -1];
 
-#define SF_MAX_BATCH  256
-#define SF_MAX_CLIPS  16
+#define SF_MAX_BATCH  1024
+#define SF_MAX_CLIPS  128
 #define SF_MAX_ZONES  64
-#define SF_SLOTS      8                       // per-call records kept for deferral
-#define SF_SLOT_BYTES (192 * 1024)
+#define SF_SLOTS      64                       // per-call records kept for deferral
+#define SF_SLOT_BYTES (512 * 1024)
 
 // A fixed ring, never an ever-growing heap: the pass may be recorded into RDG and read
 // back later in the frame, so the newest records must stay untouched, but old slots are
@@ -1553,11 +1683,83 @@ static void sf_zone_affine(SF_Zone* z, float sx, float sy, float dx, float dy)
     }
 }
 
+static void board_clip(SF_Zone& z, const BoardEye& eye,int w,int h,int side,bool rect)
+{
+    float left=side*w*.5f,right=left+w*.5f;
+    float x0=right,x1=left,y0=(float)h,y1=0;
+    SF_V2* verts[]={&z.tl,&z.tr,&z.br,&z.bl};
+    RoomPoint corners[4];
+    for(int i=0;i<4;i++){
+        auto v=verts[i];
+        corners[i]=eye.a*(2*v->x/w-1)+eye.b*(1-2*v->y/h)+eye.t;
+    }
+    auto include=[&](RoomPoint r){
+        float x=fmaxf(left,fminf(right,(1+r.x/r.z)*w*.5f));
+        float y=fmaxf(0,fminf((float)h,(1-r.y/r.z)*h*.5f));
+        x0=fminf(x0,x);x1=fmaxf(x1,x);y0=fminf(y0,y);y1=fmaxf(y1,y);
+        return SF_V2{x,y};
+    };
+    // Clip the perimeter at the near plane. A hidden corner cannot promote
+    // an empty or partially visible region to a full-eye scissor.
+    constexpr float nearZ=.001f;
+    for(int i=0;i<4;i++){
+        auto a=corners[i],b=corners[(i+1)%4];
+        if(a.z>=nearZ)*verts[i]=include(a);
+        else rect=true;
+        if((a.z>=nearZ)!=(b.z>=nearZ)){
+            float k=(nearZ-a.z)/(b.z-a.z);
+            include({a.x+(b.x-a.x)*k,a.y+(b.y-a.y)*k,nearZ});
+        }
+    }
+    if(rect) {
+        if(!(x0<x1 && y0<y1)){z={{left,0},{left,0},{left,0},{left,0},1};return;}
+        x0=floorf(x0);x1=ceilf(x1);y0=floorf(y0);y1=ceilf(y1);
+        z.tl={x0,y0}; z.tr={x1,y0}; z.bl={x0,y1}; z.br={x1,y1};
+    }
+}
+
+// Splits require one owner per source batch, including the dialogue strip.
+// A shared or missing scissor may contain a frame, currency or a full dimmer.
+static bool independent_panels(const SF_View* view,int first,const UiLayout& ui,int w,int h)
+{
+    if(!view || !view->data || view->num<1 || view->num>SF_MAX_BATCH)return false;
+    int visited=0;
+    for(int i=first;i>=0;i=view->data[i].next){
+        if(i>=view->num || ++visited>view->num)return false;
+        auto clip=view->data[i].clip;
+        if(!clip || clip->scissor.set!=1 || clip->stencil.num)return false;
+        auto& z=clip->scissor.value;
+        if(!(z.tl.x<z.br.x && z.tl.y<z.br.y && z.tl.x==z.bl.x && z.tr.x==z.br.x &&
+            z.tl.y==z.tr.y && z.bl.y==z.br.y))return false;
+        int owners=0;
+        for(auto& tile:ui.panels)
+            if(tile.active() && z.tl.x>=tile.l*w && z.tl.y>=tile.t*h && z.br.x<=tile.r*w && z.br.y<=tile.b*h)
+                ++owners;
+        if(owners!=1)return false;
+    }
+    return visited>0;
+}
+
+static void fit_panels(UiLayout& ui,const SF_View* view,int first,int w,int h)
+{
+    if(ui.activeCount()<=1)return;
+    if(!ui.grouped){
+        if(independent_panels(view,first,ui,w,h))return;
+        ui.groupBody();
+    }
+    // Recheck even when the game already requested two panels. Decide from
+    // this frame's draw list so opening a popup between UI scans is safe.
+    if(ui.activeCount()>1 && !independent_panels(view,first,ui,w,h)){
+        ui.fullPage=true;
+        ui.groupBody();
+    }
+}
+
 // in        : the per-eye FSlateDrawElementsPassInputs copy (matrix already scaled)
 // sx/sy/tx/ty: the same NDC affine the matrix got, used to move the clip zones
 static int sf_build_eye(const void* in, const void* viewPtr, int firstBatch,
                         float sx, float sy, float tx, float ty,
-                        int w, int h, int secondEye, void** outIn, void** outView)
+                        int w, int h, int secondEye, void** outIn, void** outView,const BoardEye* board,const Tile* tile=nullptr,int* start=nullptr)
 {
     if (!in || !viewPtr || !outIn || !outView) return 0;
     SF_View view;
@@ -1583,7 +1785,24 @@ static int sf_build_eye(const void* in, const void* viewPtr, int firstBatch,
     unsigned char seen[SF_MAX_BATCH];
     memset(seen, 0, sizeof(seen));
 
+    SF_Clip* boundary=nullptr;
+    if(board) {
+        boundary=(SF_Clip*)sf_take(&p,end,sizeof(SF_Clip));
+        if(!boundary) return 0;
+        memset(boundary,0,sizeof(*boundary));
+        boundary->scissor.set=1;
+        float l=secondEye*w*.5f,r=l+w*.5f;
+        boundary->scissor.value={{l,0},{r,0},{l,(float)h},{r,(float)h},1};
+    }
+    if(tile && board){
+        float l=tile->l*w,r=tile->r*w,t=tile->t*h,b=tile->b*h;
+        auto& z=boundary->scissor.value;
+        z={{l,t},{r,t},{l,b},{r,b},1};
+        board_clip(z,*board,w,h,secondEye,true);
+    }
     int count = 0;
+    int previous=-1;
+    if(start)*start=-1;
     for (int i = firstBatch; i >= 0;)
     {
         if (i >= view.num || seen[i]) return 0;
@@ -1616,19 +1835,48 @@ static int sf_build_eye(const void* in, const void* viewPtr, int firstBatch,
                     memcpy(z, b.clip->stencil.data, (size_t)c->stencil.num * sizeof(SF_Zone));
                     c->stencil.data = z;
                 }
+                if(board) {
+                    // Full-width panels clip the horizontal split in the vertex
+                    // projection. Keep the native stencil for its own mask.
+                    if(tile && c->stencil.num && (tile->l!=0 || tile->r!=1))return 0;
+                    if(c->scissor.set){
+                        auto& z=c->scissor.value;
+                        if(tile){
+                            float x=fmaxf(z.tl.x,tile->l*w),y=fmaxf(z.tl.y,tile->t*h);
+                            float r=fminf(z.br.x,tile->r*w),b=fminf(z.br.y,tile->b*h);
+                            if(x>=r || y>=b) z={{0,0},{0,0},{0,0},{0,0},1};
+                            else z={{x,y},{r,y},{x,b},{r,b},1};
+                        }
+                        board_clip(z,*board,w,h,secondEye,true);
+                    }
+                    else if(!c->stencil.num) c->scissor=boundary->scissor;
+                    for(int j=0;j<c->stencil.num;++j)
+                        board_clip(c->stencil.data[j],*board,w,h,secondEye,false);
+                } else {
                 if (c->scissor.set) sf_zone_affine(&c->scissor.value, sx, sy, dx, dy);
                 for (int j = 0; j < c->stencil.num; ++j)
                     sf_zone_affine(&c->stencil.data[j], sx, sy, dx, dy);
+                }
                 oldClip[k] = b.clip;
                 newClip[k] = c;
                 ++nClip;
             }
             b.clip = newClip[k];
+        } else if(board) b.clip=boundary;
+        if(start && b.clip && b.clip->scissor.set){
+            auto& z=b.clip->scissor.value;
+            if(!(z.tl.x<z.br.x && z.tl.y<z.br.y)){i=b.next;continue;}
+        }
+        if(start){
+            if(previous<0)*start=i;
+            else batches[previous].next=i;
+            previous=i;
         }
         ++count;
         i = b.next;
     }
-    if (count == 0) return 0;
+    if (count == 0) return start!=nullptr;
+    if(previous>=0)batches[previous].next=-1;
 
     BYTE* sfIn = (BYTE*)sf_take(&p, end, SPI_SIZE);
     SF_View* sfView = (SF_View*)sf_take(&p, end, sizeof(SF_View));
@@ -1715,7 +1963,7 @@ static void detour_SlatePass(void* gb, const void* policy, const void* inputs,
     // two eyes ~22 deg apart when asymmetric OpenXR frustums were active, causing severe
     // double vision and blur.  Sizing to tanHalfW=0.80 (~77 deg horizontal) keeps the
     // HUD readable without plastering corners across the peripheral edges.
-    BYTE bvBefore[64];
+    BYTE bvBefore[sizeof(SF_View)];
     const bool probeBatch = (batchView != NULL) && (InterlockedCompareExchange(&g_slateProbe, 1, 0) == 0);
     if (probeBatch) memcpy(bvBefore, batchView, sizeof(bvBefore));
 
@@ -1732,9 +1980,51 @@ static void detour_SlatePass(void* gb, const void* policy, const void* inputs,
     const float tanHalfW = 0.80f;
     const float tanHalfH = (float)(tanHalfW / aspect);
 
+    static RoomBoard panel,anchor;
+    static LONG lastCenter=-1;
+    PvrAppliedPose pose={};
+    bool film=g_film!=0;
+    auto room=active_room();
+    LONG serial=room?room->center:0;
+    if(film || serial!=lastCenter) {panel.valid=false;lastCenter=serial;}
+    bool spatial=!film && g_hudDepthM>.05 && g_ap && pvr_ap_read(g_ap,&pose) &&
+        pvr_ap_ok(&pose) && GetTickCount64()-pose.t_ms<400;
+    if(!spatial && room){
+        auto bus=touchBus(room);
+        if(bus->layoutTime){
+            InterlockedIncrement(&bus->layoutSeq);
+            bus->layoutTime=0;
+            InterlockedIncrement(&bus->layoutSeq);
+        }
+    }
+    if(spatial && !panel.valid) {
+        panel.place(pose.q,pose.p,(float)g_hudDepthM,(float)aspect);
+        anchor=panel;anchor.center={pose.p[0],pose.p[1],pose.p[2]};
+        logf("[board] placed at %.2f %.2f %.2f",panel.center.x,panel.center.y,panel.center.z);
+    }
+    UiLayout ui={};
+    // A concurrent scan can leave the mailbox briefly odd. Keep the last
+    // geometry on screen without extending the lifetime of its input targets.
+    static UiLayout previousUI={};
+    static PanelHold hold;
+    static ULONGLONG previousTick=0;
+    static LONG previousCenter=-1;
+    const ULONGLONG uiNow=GetTickCount64();
+    const bool playingUI=spatial && room && room->screen==Match;
+    if(!playingUI || previousCenter!=serial){previousTick=0;hold={};}
+    const bool fresh=playingUI && gameUI(room)->get(ui,uiNow,&previousTick);
+    if(fresh){previousUI=ui;previousCenter=serial;}
+    else if(previousTick && uiNow>=previousTick && uiNow-previousTick<250)ui=previousUI;
+    else previousTick=0;
+    const bool matchFrame=previousTick!=0;
+    if(matchFrame){
+        fit_panels(ui,(const SF_View*)batchView,firstBatch,viewportW,viewportH);
+        hold.apply(ui,uiNow);
+    }
     float cx_eyes[2] = { 0.0f, 0.0f };
     float sx_eyes[2] = { 0.5f, 0.5f };
 
+    bool visibleEye[2]={};
     for (int e = 0; e < 2; ++e)
     {
         const float m00_e = g_haveProjEye[e] ? (float)g_projEye[e][0] : g_lastM00;
@@ -1813,19 +2103,79 @@ static void detour_SlatePass(void* gb, const void* policy, const void* inputs,
         cx_eyes[e] = cx_eye;
         sx_eyes[e] = sx_scale;
 
+        BoardEye board;
+        if(film) {
+            sx_scale=sy_scale=1;cx_eye=cy_eye=0;
+            memcpy(copy,in,SPI_SIZE);
+            for(int i=0;i<16;i+=4) m[i]=.5f*m[i]+eyeCenterSbs*m[i+3];
+        } else if(spatial) {
+            void *passes[tileCount]={},*lists[tileCount]={};
+            int starts[tileCount]={};
+            bool split=matchFrame;
+            for(int j=0;split && j<tileCount;j++){
+                if(!ui.panels[j].active())continue;
+                auto region=ui.panels[j].plane(anchor,(float)aspect);
+                board.setup(region,pose.q,pose.p,e,eyeX_e,eyeY_e,g_ipdSrc==1?g_eye[e][2]:0,
+                           m00_e,m11_e,m20_e,m21_e);
+                memcpy(copy,in,SPI_SIZE);
+                ui.panels[j].project(board,m);
+                split=sf_build_eye(copy,batchView,firstBatch,0,0,0,0,(int)fullW,(int)fullH,
+                    e,&passes[j],&lists[j],&board,&ui.panels[j],&starts[j])!=0;
+                if(passes[j])visibleEye[e]=true;
+            }
+            visibleEye[e]=visibleEye[e] && split;
+            if(room && e==1){
+                auto bus=touchBus(room);
+                const bool interactive=fresh && visibleEye[0] && visibleEye[1];
+                InterlockedIncrement(&bus->layoutSeq);
+                if(interactive){
+                    auto shown=shownUI(room);
+                    if(!bus->layoutTime || bus->aspect!=(float)aspect ||
+                       memcmp(&bus->anchor,&anchor,sizeof(anchor)) ||
+                       memcmp(shown->layout.panels,ui.panels,sizeof(ui.panels)))++bus->geometry;
+                    shown->send(ui,GetTickCount64());
+                }
+                bus->anchor=anchor;bus->aspect=(float)aspect;
+                bus->layoutTime=interactive?GetTickCount64():0;
+                InterlockedIncrement(&bus->layoutSeq);
+            }
+            if(split){
+                sx_eyes[e]=sx_scale;
+                static LONG reported=0;
+                int panels=ui.activeCount();
+                if(InterlockedExchange(&reported,panels)!=panels)
+                    logf("[board] %d panels, dialogue boundary %.3f",panels,ui.panels[0].b);
+                for(int j=0;j<tileCount;j++)
+                    if(passes[j])g_origSlatePass(gb,policy,passes[j],lists[j],starts[j],layerRange);
+                continue;
+            }
+            board.setup(panel,pose.q,pose.p,e,eyeX_e,eyeY_e,g_ipdSrc==1?g_eye[e][2]:0,
+                        m00_e,m11_e,m20_e,m21_e);
+            memcpy(copy,in,SPI_SIZE);
+            board.transform(m);
+        }
         // Matrix AND clip zones must move together -- see sf_build_eye().
         void* sfIn = NULL;
         void* sfView = NULL;
         if (sf_build_eye(copy, batchView, firstBatch,
                          0.5f * sx_scale, sy_scale,
                          eyeCenterSbs + 0.5f * cx_eye, cy_eye,
-                         (int)fullW, (int)fullH, (e == 1), &sfIn, &sfView))
+                         (int)fullW, (int)fullH, (e == 1), &sfIn, &sfView,spatial?&board:nullptr))
         {
             g_origSlatePass(gb, policy, sfIn, sfView, firstBatch, layerRange);
         }
         else
         {
-            // Fail closed to the old shape: scaled matrix over the original clips.
+            // Without a private scissor, never let one eye spill into its neighbour.
+            if(spatial) {
+                static LONG failures=0;
+                LONG num=InterlockedIncrement(&failures);
+                if(num<=3 || num%1800==0) logf("[board] unsupported clip/batch, legacy draw count=%ld",num);
+                memcpy(copy,in,SPI_SIZE);
+                m[0]=orig_m00*.5f*sx_scale; m[4]=orig_m10*.5f*sx_scale;
+                m[12]=orig_m30*.5f*sx_scale+eyeCenterSbs+.5f*cx_eye;
+                m[1]=orig_m01*sy_scale;m[5]=orig_m11*sy_scale;m[13]=orig_m31*sy_scale+cy_eye;
+            }
             g_origSlatePass(gb, policy, copy, batchView, firstBatch, layerRange);
         }
     }
@@ -1834,11 +2184,11 @@ static void detour_SlatePass(void* gb, const void* policy, const void* inputs,
     {
         const BYTE* bv = (const BYTE*)batchView;
         int diffs = 0;
-        for (int i = 0; i < 64; ++i) if (bv[i] != bvBefore[i]) ++diffs;
+        for (int i = 0; i < sizeof(SF_View); ++i) if (bv[i] != bvBefore[i]) ++diffs;
         unsigned long long q0a, q0b, q1a, q1b;
         memcpy(&q0b, bvBefore, 8); memcpy(&q0a, bv, 8);
         memcpy(&q1b, bvBefore + 8, 8); memcpy(&q1a, bv + 8, 8);
-        logf("[slate] batchView %p across two calls: %d/64 bytes differ | q0 %llX -> %llX | q1 %llX -> %llX",
+        logf("[slate] batchView %p across two calls: %d/16 bytes differ | q0 %llX -> %llX | q1 %llX -> %llX",
              batchView, diffs, q0b, q0a, q1b, q1a);
     }
 
@@ -1858,7 +2208,7 @@ static void detour_SlatePass(void* gb, const void* policy, const void* inputs,
 
 static int install_slate_hook(void)
 {
-    BYTE* fn = (BYTE*)g_base + RVA_SLATE_PASS;
+    BYTE* fn = (BYTE*)g_base + g_build->slate;
     if (memcmp(fn, EXPECTED_PROLOGUE_SLATE, 5) != 0)
     {
         logf("[slate] prologue mismatch at %p: %02X %02X %02X %02X %02X",
@@ -1902,7 +2252,7 @@ static int install_slate_hook(void)
     FlushInstructionCache(GetCurrentProcess(), fn, 5);
     VirtualProtect(fn, 16, oldProt, &oldProt);
     g_slateHooked = 1;
-    logf("[slate] hooked AddSlateDrawElementsPass (rva 0x%X) at %p", RVA_SLATE_PASS, fn);
+    logf("[slate] hooked AddSlateDrawElementsPass (rva 0x%X) at %p", g_build->slate, fn);
     logf("[slate]   relay %p, trampoline %p, INPUTS sizeof=%d (ElementsTexture@+%d)",
          relay, g_slateTramp, SPI_SIZE, SPI_ELEMENTS);
     return 1;
@@ -2076,8 +2426,11 @@ static DWORD WINAPI init_thread(LPVOID)
     g_base = (void*)mod;
     logf("main module base = %p", g_base);
 
-    g_gengineSlot = (void**)((BYTE*)g_base + RVA_GENGINE);
-    logf("GEngine slot = %p (rva 0x%X)", g_gengineSlot, RVA_GENGINE);
+    g_build=verifiedBuild((BYTE*)g_base);
+    if(!g_build){logf("[compat] unsupported executable or modified interfaces, stereo disabled");return 0;}
+    logf("[compat] verified Steam build %lu",g_build->steam);
+    g_gengineSlot = (void**)((BYTE*)g_base + g_build->engine);
+    logf("GEngine slot = %p (rva 0x%X)", g_gengineSlot, g_build->engine);
 
     int on = stereo_flag_present();
     g_stereoOn = on ? 1 : 0;
@@ -2096,7 +2449,8 @@ static DWORD WINAPI init_thread(LPVOID)
         logf("[hook] failed - exiting");
         return 0;
     }
-    install_player_view_hook();
+    if(install_player_view_hook()) g_cupSupport=installGlassCursor((BYTE*)g_base);
+    logf("[glass] native cursor available=%d",g_cupSupport);
 
     // non-fatal: the stereo path must keep working even if the Slate pass hook fails
     g_hudDup = file_present(PVR_HUD_DUP_FLAG) ? 1 : 0;

@@ -2,9 +2,41 @@ import os
 from pathlib import Path
 import re
 import sys
+from typing import NamedTuple
 
 EXE_NAME = "PUKEY_GODDESS_SHOT_TRICK-Win64-Shipping.exe"
 APP_ID = "4150720"
+
+
+class GameBuild(NamedTuple):
+    steam: int
+    objects: int
+    selector: int
+    selector_class: int
+    glass: int
+
+
+BUILDS = {
+    0xe5534ab5: GameBuild(27263398, 0x891db00, 0x7858c00, 0x8afbf48, 0x7907f90),
+    0x8ed99cff: GameBuild(27430232, 0x891bb00, 0x78579f0, 0x8af9f48, 0x7907000),
+}
+
+
+def detect_build(path):
+    with open(path, 'rb') as exe:
+        header = exe.read(64)
+        offset = int.from_bytes(header[60:64], 'little')
+        if header[:2] != b'MZ' or not 64 <= offset <= 4096:
+            return None
+        exe.seek(offset)
+        pe = exe.read(84)
+    if len(pe) != 84 or pe[:6] != b'PE\0\0\x64\x86' or pe[24:26] != b'\x0b\x02':
+        return None
+    build = BUILDS.get(int.from_bytes(pe[8:12], 'little'))
+    size = int.from_bytes(pe[80:84], 'little')
+    if not build or size < build.selector_class + 8 or (build.steam == 27430232 and size != 0x93de000):
+        return None
+    return build
 
 
 def mod_root():

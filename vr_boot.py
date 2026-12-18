@@ -25,7 +25,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from game_paths import discover_game, mod_root, steam_roots, steam_libraries, python_interpreters
+from game_paths import detect_build, discover_game, mod_root, steam_roots, steam_libraries, python_interpreters
 import win32api
 import win32con
 import win32gui
@@ -70,7 +70,7 @@ REANCHOR = os.path.join(ROOT, "panel_reanchor")
 TIMELINE = os.path.join(OUT, "boot_timeline.txt")
 
 NO_WINDOW = 0x08000000          # CREATE_NO_WINDOW, so no console flashes up
-VERSION = "0.6.3 Universal VR"
+VERSION = "0.6.5.8 Universal VR"
 
 
 # ---------------------------------------------------------------------------
@@ -235,7 +235,7 @@ class Boot:
             for m in msgs:
                 self.say("  [theater] " + m)
 
-    def write_flags(self):
+    def write_flags(self, allow_override=True):
         """Everything the game needs must exist before its process does."""
         self.fix_steam_theater()
         for name in ("stereo_on", "aim_on"):
@@ -261,7 +261,7 @@ class Boot:
             # Used to bisect uipipe's paths without editing the launcher each time.
             override = os.path.join(ROOT, "uipipe_override.txt")
             with open(os.path.join(OUT, "uipipe_cfg.txt"), "w") as f:
-                if os.path.exists(override):
+                if allow_override and os.path.exists(override):
                     with open(override, "r", encoding="utf-8", errors="replace") as g:
                         f.write(g.read())
                     self.say("  uipipe cfg: override file in use")
@@ -396,9 +396,6 @@ class Boot:
         with no dialog.  One retry turns a flaky start into a working one, and the second
         attempt runs with the winning order already established.
         """
-        # The GUI's start button calls stop() first (to clear a previous session), which
-        # sets _stop; clearing it here is what makes run() able to start at all.
-        self._stop.clear()
         for attempt in (1, 2):
             if self._stop.is_set():
                 return
@@ -410,8 +407,11 @@ class Boot:
                 self._close_session()
             if self._stop.is_set():
                 return
+            if attempt == 2:
+                self.say("VR 启动失败，已重试一次。请查看 out/boot_present.txt 和 log/pukevr.log。")
+                return
             self.say("startup failed - retrying once")
-            time.sleep(2.0)
+            self._stop.wait(2.0)
 
     def _check_input(self):
         if self._stop.is_set() or not self._pre or self._pre.poll() is not None:
@@ -463,14 +463,22 @@ class Boot:
         self.injected.clear()
         self.t0 = time.time()
         panel = self.panel and self.mode == "sbs"
+        build = detect_build(EXE) if self.mode == 'sbs' else None
+        if self.mode == 'sbs' and not build:
+            self.say('未识别的游戏版本，已停止 VR 启动。请检查 PukeVR 兼容版本。')
+            return True
+        if build:
+            self.say('Steam Build %d' % build.steam)
+        allow_override = bool(build and build.steam == 27263398)
         self.say("mode=%s%s" % (self.mode, "  panel" if panel else ""))
         self.kill_game()
-        time.sleep(1.0)
+        if self._stop.wait(1.0):
+            return True
         self.promote_builds()
-        self.write_flags()
+        self.write_flags(allow_override)
 
         capture_env = os.environ.copy()
-        window_panel = panel and not os.path.exists(os.path.join(ROOT, "uipipe_override.txt"))
+        window_panel = panel and not (allow_override and os.path.exists(os.path.join(ROOT, "uipipe_override.txt")))
         if window_panel:
             capture_env["PUKEVR_WINDOW_PANEL"] = "1"
         exe = PANEL_PRESENT if (panel and os.path.exists(PANEL_PRESENT)) else PRESENT
@@ -503,8 +511,14 @@ class Boot:
             level = ""
         extra = shlex.split(level) if level else []
         game_argv = [EXE] + extra
-        self._game = subprocess.Popen(game_argv, cwd=GAME_DIR,
-                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        with self._cleanup_lock:
+            if self._stop.is_set():
+                return True
+            if self._pre.poll() is not None:
+                self.say("VR 显示程序已退出，本次未启动游戏。")
+                return False
+            self._game = subprocess.Popen(game_argv, cwd=GAME_DIR,
+                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.say("game launched" + ("  (%s)" % level if level else ""))
 
         dlls = []
@@ -627,7 +641,9 @@ class Boot:
     def stop(self):
         self._stop.set()
         self._close_session()
-        self.kill_game()
+        if self._game is not None:
+            self.kill_game()
+            self._game = None
         self.say("stopped")
 
 
@@ -680,8 +696,6 @@ def run_gui(mode="sbs", panel=True):
         def worker():
             try:
                 say("--- 启动 ---")
-                boot.stop()
-                time.sleep(0.5)
                 boot.run()
             except Exception:
                 # This thread has no console, so a raise used to look like
@@ -765,7 +779,9 @@ def _main():
             if not selected and Path(ROOT, "game_directory.txt").is_file():
                 selected = Path(ROOT, "game_directory.txt").read_text(encoding="utf-8").strip()
             result = {"root": ROOT, "build": B, "game": str(discover_game(override=selected))}
-            status = 0
+            build = detect_build(result['game'])
+            result['steam_build'] = build.steam if build else None
+            status = 0 if build else 2
         except OSError as error:
             result = {"root": ROOT, "build": B, "error": str(error)}
             status = 1

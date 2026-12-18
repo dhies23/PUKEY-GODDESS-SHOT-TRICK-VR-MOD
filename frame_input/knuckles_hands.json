@@ -1,0 +1,20 @@
+{
+  "controller_type": "knuckles",
+  "name": "PukeVR finger poses",
+  "category": "steamvr_input",
+  "bindings": {
+    "/actions/frame": {
+      "sources": [],
+      "skeleton": [
+        {
+          "output": "/actions/frame/in/left_hand",
+          "path": "/user/hand/left/input/skeleton/left"
+        },
+        {
+          "output": "/actions/frame/in/right_hand",
+          "path": "/user/hand/right/input/skeleton/right"
+        }
+      ]
+    }
+  }
+}

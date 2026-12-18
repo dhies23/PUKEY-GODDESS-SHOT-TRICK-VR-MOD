@@ -73,6 +73,7 @@
 
 #include "pukevr_head.h"
 #include "pvr_aim_state.h"
+#include "spatial_ui.h"
 #include "pvr_key_pulse.h"
 #include "uipipe_head.h"   // PvrNavState: button-navigation pulses from the presenter
 
@@ -406,7 +407,7 @@ static void move_logical(HWND h, int px, int py, int cw, int ch)
     SendInput(1, &in, sizeof(INPUT));
 }
 
-static int click_logical(const char* why, int px, int py, int* outX, int* outY)
+static int click_logical(const char* why, int px, int py, int* outX, int* outY, const PvrAimState* tap=nullptr)
 {
     if (file_present(F_BUTTONS_ONLY)) return 0;
     HWND h = own_window();
@@ -426,6 +427,24 @@ static int click_logical(const char* why, int px, int py, int* outX, int* outY)
 
     POINT pt = { px, py };
     ClientToScreen(h, &pt);
+
+    if(tap){
+        auto room=spatialControl(g_headView);
+        UiLayout ui={};
+        auto now=GetTickCount64();
+        if(!tap->panelHit || now-tap->t_ms>110 || room->screen || room->status ||
+           GetForegroundWindow()!=h || !gameUI(room)->get(ui,now))return 0;
+        auto button=ui.hit(tap->normU,tap->normV);
+        if(!button || button->id!=tap->touchId)return 0;
+        LPARAM pos=MAKELPARAM(px,py);
+        SetCursorPos(pt.x,pt.y);
+        PostMessageW(h,WM_MOUSEMOVE,0,pos);
+        if(!PostMessageW(h,WM_LBUTTONDOWN,MK_LBUTTON,pos))return 0;
+        Sleep(32);
+        PostMessageW(h,WM_LBUTTONUP,0,pos);
+        *outX=px;*outY=py;
+        return 1;
+    }
 
     const int sw = GetSystemMetrics(SM_CXSCREEN);
     const int sh = GetSystemMetrics(SM_CYSCREEN);
@@ -858,7 +877,7 @@ static DWORD WINAPI aim_thread(LPVOID)
                     }
 
                     if (click_logical(aim.panelHit ? "click@panel" : "click@gameplay",
-                                      cx, cy, &ox, &oy))
+                                      cx, cy, &ox, &oy,aim.touchId?&aim:nullptr))
                     {
                         fires++;
                         logf("[click] Controller click injected instantly at logical (%d, %d)%s",

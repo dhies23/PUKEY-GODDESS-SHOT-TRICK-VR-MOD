@@ -52,7 +52,9 @@
 // the contract
 // ---------------------------------------------------------------------------
 
+#ifndef PVR_HEAD_SHM_NAME
 #define PVR_HEAD_SHM_NAME "Local\\pukevr_head"
+#endif
 
 // Fixed size handed to CreateFileMappingA.  Only the first sizeof(PvrHeadFrame)
 // bytes are ever used; the rest is slack so a wrong size can never truncate it.

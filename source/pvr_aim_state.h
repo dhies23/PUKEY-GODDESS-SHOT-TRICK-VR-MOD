@@ -31,7 +31,7 @@ struct PvrAimState
     float    stickLX;       // 56 left stick X (-1.0 .. +1.0 for WASD)
     float    stickLY;       // 60 left stick Y (-1.0 .. +1.0 for WASD)
     uint32_t buttons;       // 64 bitmask
-    uint32_t reserved;      // 68 padding
+    uint32_t touchId;       // 68 menu button for this click serial, zero for ray
 };
 
 typedef char pvr_aim_size_check[(sizeof(PvrAimState) == 72) ? 1 : -1];
@@ -44,7 +44,7 @@ static __inline PvrAimState* pvr_aim_at(void* sectionBase)
 static __inline void pvr_aim_publish(PvrAimState* a, uint32_t valid, int32_t panelHit,
                                      int32_t pixelX, int32_t pixelY, float progress,
                                      uint32_t clickPending, uint64_t t_ms, float normU, float normV,
-                                     float stickLX, float stickLY, uint32_t buttons)
+                                     float stickLX, float stickLY, uint32_t buttons, uint32_t touchId=0)
 {
     if (!a) return;
     const uint32_t s = a->seq;
@@ -66,6 +66,7 @@ static __inline void pvr_aim_publish(PvrAimState* a, uint32_t valid, int32_t pan
     a->stickLX      = stickLX;
     a->stickLY      = stickLY;
     a->buttons      = buttons;
+    a->touchId      = touchId;
 
     MemoryBarrier();
     a->seq = s + 2;
@@ -95,6 +96,7 @@ static __inline int pvr_aim_read(const PvrAimState* ca, PvrAimState* out)
         out->stickLX      = a->stickLX;
         out->stickLY      = a->stickLY;
         out->buttons      = a->buttons;
+        out->touchId      = a->touchId;
         MemoryBarrier();
         if (a->seq != s1) continue;
         return (out->magic == PVR_AIM_MAGIC && out->version == PVR_AIM_VERSION && out->valid);

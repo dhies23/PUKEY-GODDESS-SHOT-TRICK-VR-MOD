@@ -189,7 +189,17 @@
       ],
       "poses": [],
       "haptics": [],
-      "chords": []
+      "chords": [],
+      "skeleton": [
+        {
+          "output": "/actions/frame/in/left_hand",
+          "path": "/user/hand/left/input/skeleton/left"
+        },
+        {
+          "output": "/actions/frame/in/right_hand",
+          "path": "/user/hand/right/input/skeleton/right"
+        }
+      ]
     }
   }
 }
