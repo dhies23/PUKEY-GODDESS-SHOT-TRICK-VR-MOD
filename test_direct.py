@@ -41,7 +41,7 @@ def test_direct():
                 _game_window=lambda:42,log=lambda *a:None,
                 _key=lambda vk,sc,d:events.append((vk,d)) or True),patch.object(
                 desktop_view,'Desktop',return_value=Mock(poll=poll)),patch.object(
-                cup_assist,'make_assist',return_value=lambda d,b,c,i=False:(d,i)),patch.object(
+                cup_assist,'make_assist',return_value=lambda d,b,c,i=False,trigger=False:(d,i)),patch.object(
                 p.time,'monotonic',side_effect=lambda:clock[0]):
             p.main()
         assert [k for k,d in events if d]==[87,32,27,38,68,32],events

@@ -1,10 +1,13 @@
 #pragma once
 #include "finger_input.h"
-// Lofted fabric sections. Each instance joins two adjacent rings.
+#include "tailored.h"
+// The pointer and hover markers use small ring segments, separate from the cloth.
 struct GloveDraw {
     struct Part { RoomPoint center; float material; RoomPoint x;float pad0;RoomPoint y;float pad1;RoomPoint z;float pad2; };
-    struct Batch {float tangents[4],eye[4]; Part parts[448];} data={};
+    struct Batch {float tangents[4],eye[4]; Part parts[128];} data={};
     int count=0;
+    TailoredHands suit;
+    void begin(){ count=0; suit.tracked=0; }
     ID3D11VertexShader* vs=nullptr;
     ID3D11PixelShader* ps=nullptr;
     ID3D11Buffer* constants=nullptr;
@@ -12,6 +15,7 @@ struct GloveDraw {
     ID3D11RasterizerState* raster=nullptr;
     bool tried=false;
     void release(){
+        suit.release();
         if(vs)vs->Release(); if(ps)ps->Release(); if(constants)constants->Release();
         if(depth)depth->Release(); if(raster)raster->Release();
         *this=GloveDraw{};
@@ -19,10 +23,11 @@ struct GloveDraw {
     bool init(ID3D11Device* device,UINT w,UINT h){
         if(tried)return depth!=nullptr;
         tried=true;
+        if(!suit.init(device)){LogLine("[tailor] initialization failed");return false;}
         const char* shader=R"(
 struct Part {float4 center,x,y,z;};
-cbuffer Model:register(b0){float4 tangents,eye; Part parts[448];};
-struct V{float4 pos:SV_Position;float3 n:NORMAL;float mat:TEXCOORD0;};
+cbuffer Model:register(b0){float4 tangents,eye; Part parts[128];};
+struct V{float4 pos:SV_Position;float mat:TEXCOORD0;};
 V vertex(uint i:SV_VertexID,uint instance:SV_InstanceID){
     uint k=i%6;
     uint j=instance+((k==2||k==3||k==5)?1:0);
@@ -36,23 +41,15 @@ V vertex(uint i:SV_VertexID,uint instance:SV_InstanceID){
     o.pos=float4((2*pos.x-(tangents.y+tangents.x)*d)/(tangents.y-tangents.x),
         (2*pos.y-(tangents.z+tangents.w)*d)/(tangents.z-tangents.w),d-.025,d);
     if(parts[instance].x.w<0)o.pos=float4(0,0,0,1);
-    float3 radial=normalize(p.x.xyz*a.x/dot(p.x.xyz,p.x.xyz)+p.y.xyz*a.y/dot(p.y.xyz,p.y.xyz));
-    // Ease the dorsal knuckle transition where the finger tubes enter the palm.
-    o.n=normalize(radial+p.z.xyz);
     o.mat=parts[instance].center.w;
     return o;
 }
 float4 pixel(V i):SV_Target{
-    float3 n=normalize(i.n);
-    float diff=dot(n,normalize(float3(-.38,.72,.58)));
-    float rim=pow(1-abs(n.z),3);
-    float weave=frac(52.982*frac(dot(i.pos.xy,float2(.06711,.00584))))-.5;
-    float3 cloth=lerp(float3(.62,.62,.69),float3(1,.994,1),saturate(.46+.54*diff));
-    if(i.mat>3.5)return float4(.31,1,.49,1);
-    if(i.mat>2.5)return float4(.21,.84,1,1);
-    if(i.mat>1.5)return float4(float3(.025,.027,.041)+.047*saturate(diff)+rim*.034+.009*weave,1);
-    if(i.mat>.5)cloth*=.87;
-    return float4(cloth+.022*weave+.045*rim,1);
+    // title03_Button_Pressed, Hand_normal_obi, glove highlight, T_CardCheck.
+    float3 rgb=(i.mat>6.5?float3(96,10,57):i.mat>5.5?float3(35,31,32):
+                i.mat>4.5?float3(255,255,255):i.mat>3.5?float3(255,245,247):float3(255,0,90))/255.;
+    if(eye.w>0)rgb=lerp(rgb/12.92,pow((rgb+.055)/1.055,2.4),step(.04045,rgb));
+    return float4(rgb,1);
 })";
         ID3DBlob* bin=nullptr;
         auto compile=[&](const char* name,const char* target){
@@ -80,7 +77,7 @@ float4 pixel(V i):SV_Target{
         return SUCCEEDED(hr);
     }
     void ring(RoomPoint c,RoomPoint x,RoomPoint y,float m,RoomPoint normal={},bool end=false){
-        if(count>=448)return;
+        if(count>=128)return;
         data.parts[count++]={c,m,x,end?-1.f:0.f,y,0,normal,0};
     }
     // A local frame in metres. +X is the back of the glove, -Z points down the index.
@@ -114,6 +111,9 @@ float4 pixel(V i):SV_Target{
         end.x*=side?.81f:-.81f; end.y=end.y*.87f-.0004f;
         return end;
     }
+    static RoomPoint aimOrigin(int side){
+        return fingertip(FingerPose{},side);
+    }
     void hand(RoomPoint origin,RoomPoint right,RoomPoint up,RoomPoint back,int side,
               const FingerPose& pose,bool ray,bool hit,bool contact=false){
         // A slim tailored fit, preserving the reach along the pointing axis.
@@ -122,77 +122,34 @@ float4 pixel(V i):SV_Target{
         up=up*.87f;
         auto vec=[&](RoomPoint v){return right*v.x+up*v.y+back*v.z;};
         auto point=[&](RoomPoint v){return origin+vec(v);};
-        auto section=[&](float z,float a,float b,float mat=0,bool end=false){
-            ring(point({.002f,-.032f,z}),right*a,up*b,mat,{},end);
-        };
-        // Rounded knuckle line, metacarpals and wrist. Short turned hem above a shirt cuff.
-        section(-.042f,.0005f,.024f);section(-.039f,.009f,.032f);
-        section(-.031f,.014f,.039f);section(-.018f,.017f,.041f);
-        section(.003f,.0195f,.042f);section(.025f,.020f,.039f);
-        section(.040f,.019f,.034f);section(.048f,.0196f,.0335f);
-        section(.052f,.0187f,.032f);section(.058f,.020f,.032f);
-        section(.061f,.021f,.033f,1);section(.062f,.0218f,.034f);
-        section(.065f,.022f,.034f);section(.066f,.0205f,.032f,1);
-        section(.068f,.020f,.032f,1,true);
-        section(.063f,.020f,.031f);section(.067f,.024f,.0365f);
-        section(.069f,.0246f,.037f,1);section(.0698f,.0246f,.037f);
-        section(.082f,.026f,.039f);section(.085f,.027f,.039f,0,true);
-        section(.081f,.026f,.039f,2);section(.082f,.032f,.044f,2);
-        section(.085f,.0325f,.044f,2);section(.10f,.032f,.044f,2);
-        section(.164f,.041f,.05f,2);section(.28f,.052f,.06f,2,true);
-        // Three narrow raised seams over the back of the hand.
-        for(int j=-1;j<=1;j++){
-            for(int i=0;i<=9;i++){
-                float t=i/9.f;
-                float y=.021f*j*(1-.21f*t);
-                float rx=.017f+.003f*sinf(2.5f*t);
-                float ry=.041f-.003f*t;
-                float x=.00218f+rx*sqrtf(1-y*y/(ry*ry));
-                ring(point({x,y-.032f,-.017f+.051f*t}),right*.00072f,up*.0006f,1,{},i==9);
-            }
-        }
-        auto roundTip=[&](Joint a){
-            for(int i=1;i<=4;i++){
-                float phi=i*.391f;
-                float r=a.radius*cosf(phi);
-                ring(point(a.center+a.forward*(a.radius*sinf(phi))),vec(a.x)*r,vec(a.y)*r,0,
-                    vec(a.forward)*tanf(phi),i==4);
-            }
-        };
-        for(int j=0;j<4;j++){
-            auto rootJoint=digit(pose,j,0);
-            for(int k=4;k>0;k--){
-                float t=.25f*k;
-                RoomPoint q=rootJoint.center;
-                q.z+=.017f*t;q.x-=.003f*t;q.y+=(-.032f-q.y)*t*.28f;
-                float r=rootJoint.radius*(1-t*t*.76f);
-                ring(point(q),right*(r+.002f),up*(r+.001f),0,right*(.36f+.38f*t));
-            }
-            for(int i=0;i<=12;i++){
-                auto a=digit(pose,j,i);
-                float root=fmaxf(0.f,1-i*.24f);
-                ring(point(a.center),vec(a.x)*(a.radius+root*.002f),vec(a.y)*(a.radius+root*.001f),0,
-                    vec(a.x)*(.36f*root));
-                if(i==12)roundTip(a);
-            }
-        }
-        // The thumb opposes the fingers across the palm as it folds.
-        float c=pose.curl[0],abduct=pose.spread[0]*(1-c);
-        RoomPoint center={-.001f,-.014f,.037f};
-        for(int i=0;i<=10;i++){
+        suit.tracked|=1u<<side;
+        auto& skin=suit.poses[side];
+        skin.origin={origin,dotRoom(right.cross(up),back)};
+        skin.right={right,1.f/dotRoom(right,right)};
+        skin.up={up,1.f/dotRoom(up,up)};
+        skin.back={back,1.f/dotRoom(back,back)};
+        auto thumb=[](const FingerPose& p,int i,RoomPoint& center){
+            float c=p.curl[0],abduct=p.spread[0]*(1-c);
             float t=i*.1f,theta=.58f+.32f*abduct-.51f*t;
             float pitch=.80f+.29f*abduct-.84f*t-1.12f*c*t;
+            // Wrap over the curled index and middle fingers, leaving an open palm unchanged.
+            float oppose=fminf(1.f,1.25f*c)*fminf(1.f,1.15f*fminf(p.curl[1],p.curl[2]));
+            theta+=oppose*(.48f+.08f*t);
+            pitch+=oppose*(-.24f+.44f*t);
             RoomPoint x={cosf(theta),0,-sinf(theta)};
             RoomPoint f={-sinf(theta)*cosf(pitch),sinf(pitch),-cosf(theta)*cosf(pitch)};
-            RoomPoint y=x.cross(f);
             if(i)center=center+f*.009f;
-            float r=.0103f+.0042f*sinf(3.14159f*fminf(1,t*1.36f));
-            ring(point(center),vec(x)*r,vec(y)*r,0);
-            if(i==10)roundTip({center,x,y,f,r});
-        }
+            return Joint{center,x,x.cross(f),f,0};
+        };
+        RoomPoint rest={-.001f,-.014f,.037f},bent=rest;
+        for(int i=0;i<=10;i++)
+            skin.bones[i]=suit.transform(thumb({},i,rest),thumb(pose,i,bent));
+        for(int j=0;j<4;j++)for(int i=0;i<=12;i++)
+            skin.bones[13*(j+1)+i]=suit.transform(digit({},j,i),digit(pose,j,i));
         auto index=digit(pose,0,12);auto tip=index.center+index.forward*index.radius;
         if(ray || contact){
-            auto start=point(tip);
+            auto straight=digit(FingerPose{},0,12);
+            auto start=point(ray?straight.center+straight.forward*straight.radius:tip);
             float m=(hit||contact)?4.f:3.f;
             if(ray){
                 ring(start,right*.0012f,up*.0012f,m);
@@ -218,49 +175,97 @@ float4 pixel(V i):SV_Target{
             float l=fmaxf(tile.l,rect->l),r=fminf(tile.r,rect->r);
             float t=fmaxf(tile.t,rect->t),b=fminf(tile.b,rect->b);
             RoomPoint X=x*(1/w),Y=y*(1/h),Z=X.cross(Y);
-            RoomPoint center=(plane.center+head*(-1)).view(rotation)+Z*.002f;
+            auto card=ui.card[rect-ui.buttons];
+            if(card){l=rect->l;r=rect->r;t=rect->t;b=rect->b;}
+            RoomPoint center=(plane.center+head*(-1)).view(rotation)+Z*.002f+x*(l+r-1)+y*(1-t-b);
+            if(card){
+                float angle=(int(card)-90)*.017453293f;
+                auto right=X*cosf(angle)+Y*(-sinf(angle));
+                Y=X*sinf(angle)+Y*cosf(angle);X=right;
+            }
+            float hw=(r-l)*w,hh=(b-t)*h;
             for(int i=0;i<4;i++){
-                auto a=center+x*(2*(i&1?r:l)-1)+y*(1-2*(i&2?b:t));
-                auto edge=[&](RoomPoint step,RoomPoint axis){
-                    ring(a,axis*.0011f,Z*.0007f,4);
-                    ring(a+step,axis*.0011f,Z*.0007f,4,{},true);
+                auto U=X*(i&1?-1.f:1.f),V=Y*(i&2?1.f:-1.f);
+                auto a=center+U*(-hw)+V*(-hh);
+                auto edge=[&](RoomPoint axis,RoomPoint cross,float length){
+                    auto tip=a+axis*length+cross*(-.0014f);
+                    // Tapered brush tips with an offset ink keyline.
+                    ring(a+axis*(-.0028f),cross*.0032f,Z*.0003f,6);
+                    ring(tip+axis*.002f,cross*.0004f,Z*.0003f,6,{},true);
+                    ring(a+axis*(-.0016f)+Z*.0008f,cross*.0021f,Z*.0003f,3);
+                    ring(tip+Z*.0008f,cross*.00018f,Z*.0003f,3,{},true);
                 };
-                edge(X*((i&1?-1:1)*fminf(.012f,.43f*(r-l)*w)),Y);
-                edge(Y*((i&2?1:-1)*fminf(.012f,.43f*(b-t)*h)),X);
+                edge(U,V,fminf(.022f,.62f*hw));edge(V,U,fminf(.018f,.62f*hh));
+                auto glint=a+Z*.00155f;
+                ring(glint+U*(-.00065f)+V*.0026f,(U+V)*.00055f,Z*.00025f,4);
+                ring(glint+U*.0026f+V*(-.00065f),(U+V)*.00025f,Z*.00025f,4,{},true);
             }
             return;
         }
     }
-    void beam(RoomPoint from,RoomPoint to){
+    void handle(const MoveBar& bar,RoomPoint head,const float* rotation,bool hot,bool held){
+        auto c=(bar.center+head*(-1)).view(rotation);
+        auto x=bar.right.view(rotation),y=bar.up.view(rotation),z=bar.normal.view(rotation);
+        auto capsule=[&](float radius,float material,float offset){
+            for(int side:{-1,1})for(int j=0;j<=4;j++){
+                int k=side<0?4-j:j;
+                float angle=k*.3926f;
+                auto p=c+x*(side*(.055f+radius*sinf(angle)))+z*offset;
+                float r=radius*cosf(angle);
+                ring(p,y*r,z*(r*.22f),material,{},side>0 && k==4);
+            }
+        };
+        capsule(hot?.008f:.0065f,6,0);
+        capsule(hot?.0057f:.0044f,held?7.f:hot?3.f:5.f,.002f);
+        if(held)capsule(.0022f,4,.0035f);
+    }
+    void beam(RoomPoint from,RoomPoint to,bool glass=false,bool hit=true){
         auto z=to+from*(-1);
         float len=sqrtf(dotRoom(z,z));
         if(!(len>.0001f))return;
         z=z*(1/len);
-        auto x=z.cross(fabsf(z.y)<.93f?RoomPoint{0,1,0}:RoomPoint{1,0,0});
-        x=x*(1/sqrtf(dotRoom(x,x)));
-        auto y=z.cross(x);
-        {
-            ring(from,x*.0007f,y*.0007f,3);
-            ring(to,x*.00095f,y*.00095f,3,{},true);
-        }
-        for(int i=-3;i<=3;i++){
-            float r=.0045f*cosf(i*.52f);
-            ring(to+z*(.0045f*sinf(i*.52f)),x*r,y*r,4,{},i==3);
-        }
+        RoomPoint face=dotRoom(to,to)>.00001f?unitRoom(to)*(-1):RoomPoint{0,0,1};
+        RoomPoint line=z.cross(face);
+        if(dotRoom(line,line)<.0001f)line=z.cross(fabsf(z.y)<.93f?RoomPoint{0,1,0}:RoomPoint{1,0,0});
+        line=unitRoom(line);
+        auto stroke=[&](float radius,float mat,float lift){
+            ring(from+face*lift,line*(radius*.64f),face*.00012f,mat);
+            ring(to+face*lift,line*radius,face*.00012f,mat,{},true);
+        };
+        stroke(.00235f,6,0);stroke(.0015f,3,.00065f);
+        if(glass && hit)stroke(.00058f,4,.0013f);
+        auto x=unitRoom((fabsf(face.y)<.95f?RoomPoint{0,1,0}:RoomPoint{0,0,1}).cross(face));
+        auto y=face.cross(x);
+        auto diamond=[&](float size,float m,float lift){
+            auto p=to+face*lift;
+            ring(p+y*size,x*.00002f,face*.0001f,m);
+            ring(p,x*(size*.72f),face*.0001f,m);
+            ring(p+y*(-size),x*.00002f,face*.0001f,m,{},true);
+        };
+        float size=glass?(hit?.016f:.009f):.009f;
+        diamond(size,6,.002f);diamond(size*.79f,3,.0026f);
+        if(hit)diamond(size*.44f,4,.0032f);
     }
     void draw(ID3D11Device* device,ID3D11DeviceContext* ctx,ID3D11RenderTargetView* target,
               UINT w,UINT h,const float* fov,const float* offset){
-        if(!count || !init(device,w,h))return;
+        if((!count && !suit.tracked) || !init(device,w,h))return;
         for(int i=0;i<4;++i)data.tangents[i]=tanf(fov[i]);
         memcpy(data.eye,offset,12);
-        ctx->UpdateSubresource(constants,0,nullptr,&data,0,0);
+        D3D11_RENDER_TARGET_VIEW_DESC td={};target->GetDesc(&td);
+        data.eye[3]=(td.Format==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || td.Format==DXGI_FORMAT_B8G8R8A8_UNORM_SRGB || td.Format==DXGI_FORMAT_B8G8R8X8_UNORM_SRGB)?1.f:0.f;
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         ctx->OMSetRenderTargets(1,&target,depth);
         ctx->ClearDepthStencilView(depth,D3D11_CLEAR_DEPTH,1,0);
         ctx->OMSetDepthStencilState(nullptr,0);
         ctx->RSSetState(raster);
-        ctx->VSSetConstantBuffers(0,1,&constants);
-        ctx->VSSetShader(vs,nullptr,0);ctx->PSSetShader(ps,nullptr,0);
-        ctx->DrawInstanced(24*6,count-1,0,0);
+        suit.draw(ctx,target,data.tangents,offset);
+        if(count>1){
+            ctx->UpdateSubresource(constants,0,nullptr,&data,0,0);
+            ctx->VSSetConstantBuffers(0,1,&constants);
+            ctx->PSSetConstantBuffers(0,1,&constants);
+            ctx->VSSetShader(vs,nullptr,0);ctx->PSSetShader(ps,nullptr,0);
+            ctx->DrawInstanced(24*6,count-1,0,0);
+        }
         ctx->OMSetRenderTargets(0,nullptr,nullptr);
         ctx->RSSetState(nullptr);
     }

@@ -315,7 +315,8 @@ def main():
                 and not os.path.exists(os.path.join(ROOT, "pad_no_rotate"))):
             lx, ly = movement(lx, ly, yaw + (turn if abs(turn) < 360 else 0))
         direction = (buttons >> 8) & 15
-        direction, interact = route_direction(direction, base, back or not gameplay or abs(lx)+abs(ly) > .5, interact)
+        direction, interact = route_direction(direction, base, back or not gameplay or abs(lx)+abs(ly) > .5,
+                                              interact, max(lt,rt)>.12 or confirm.trigger)
         _drive_keys(lx, ly, interact, back, direction)
 
         time.sleep(1 / 120)

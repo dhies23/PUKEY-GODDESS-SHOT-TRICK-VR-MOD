@@ -1274,17 +1274,52 @@ static void detour_Draw(void* self, void* viewport, void* canvas)
         bool play=pvr_mode_read(base,&mode) && mode!=0;
         static ULONGLONG nextScan=0;
         static ScreenKind screen=Normal;
+        static int selectorIndex=-1;
+        static bool modal=false;
         ULONGLONG now=GetTickCount64();
         if(g_knownCinema && now>=nextScan){
-            nextScan=now+90;
+            nextScan=now+(screen==Match?45:90);
             UiLayout options={};
-            ScreenKind current=scanScreens((BYTE*)g_base,*g_build,&options,(float)g_fullW,(float)g_fullH);
-            if(play && current==Normal && options.count && options.grouped){
+            ScreenKind current=scanScreens((BYTE*)g_base,*g_build,&options,(float)g_fullW,(float)g_fullH,&selectorIndex);
+            // A conversation can use the board renderer without being a battle.
+            options.battle=battlePanel(current,options,play);
+            static int lastBoard=-1;
+            int boardState=options.battle | (options.exploring<<1);
+            if(lastBoard!=boardState){
+                lastBoard=boardState;
+                logf("[board] battle=%u search=%u viewport=%d",options.battle,options.exploring,current);
+            }
+            modal=options.fullPage && options.count;
+            if(current!=Match && screenForControls(current,options,play)==Match){
                 current=Match;options.fullPage=true;
             }
             if(current==Match || (current==Normal && !play)){
                 if(current==Match)options.arrange();
                 gameUI(c)->send(options,now);
+                static ULONGLONG cardLog=0;
+                static unsigned lastRaised=0;
+                if((options.cardPage || options.statusButton) && (now>=cardLog || lastRaised!=options.raised)){
+                    cardLog=now+1500;lastRaised=options.raised;
+                    logf("[cards] page=%u battle=%u duel=%u status=%u raised=%u slot=%d",options.cardPage,options.battle,options.duel,options.statusButton,options.raised,int(options.handPage)-1);
+                    for(unsigned i=0;i<options.count;i++){
+                        auto& a=options.buttons[i];
+                        if(options.card[i] || a.id==options.duel || a.id==options.statusButton)
+                            logf("[cards] id=%u angle=%d uv=%.3f,%.3f..%.3f,%.3f",a.id,options.card[i]?int(options.card[i])-90:0,a.l,a.t,a.r,a.b);
+                    }
+                }
+                static unsigned prior[2]={};
+                static ULONGLONG choiceLog=0;
+                if(memcmp(prior,options.choice,sizeof(prior)) ||
+                   ((prior[0] || prior[1]) && now>=choiceLog)){
+                    choiceLog=now+1500;
+                    memcpy(prior,options.choice,sizeof(prior));
+                    logf("[choice] left=%u right=%u viewport=%ldx%ld",prior[0],prior[1],g_fullW,g_fullH);
+                    for(unsigned i=0;i<options.count;i++){
+                        auto a=options.buttons[i];
+                        if(a.id==prior[0] || a.id==prior[1])
+                            logf("[choice] button=%u uv=%.3f,%.3f..%.3f,%.3f",a.id,a.l,a.t,a.r,a.b);
+                    }
+                }
                 static int oldCount=-1;
                 if(oldCount!=(int)options.count){
                     logf("[controls] live targets=%u",options.count);
@@ -1299,7 +1334,11 @@ static void detour_Draw(void* self, void* viewport, void* canvas)
         if(film!=!!g_film) logf("[cinema] active=%d signal=%ld screen=%d",film,g_movieSignal,screen);
         g_film=film;
         c->status=film;
-        c->supported=g_cupSupport && play && !film;
+        const bool allowSelection=g_cupSupport && play && !film && !modal &&
+            !useTheatre(screen) && screen!=PlayerAnimation;
+        auto glasses=allowSelection?sampleSelector((BYTE*)g_base,*g_build,selectorIndex):GlassSample{};
+        glassMailbox(base)->send(glasses,now);
+        c->supported=glasses.count!=0;
         // The headset deliberately waits for camera motion to settle. The
         // monitor must mask the SBS scene during that wait as well.
         *desktopState(c)=monitorMode(g_stereoOn!=0,play,g_hudDup!=0,film,screen,cameraAway());
@@ -1980,7 +2019,9 @@ static void detour_SlatePass(void* gb, const void* policy, const void* inputs,
     const float tanHalfW = 0.80f;
     const float tanHalfH = (float)(tanHalfW / aspect);
 
-    static RoomBoard panel,anchor;
+    static RoomBoard panel,home;
+    static RoomPoint shift={};
+    static BoardAngles angles={};
     static LONG lastCenter=-1;
     PvrAppliedPose pose={};
     bool film=g_film!=0;
@@ -1999,7 +2040,7 @@ static void detour_SlatePass(void* gb, const void* policy, const void* inputs,
     }
     if(spatial && !panel.valid) {
         panel.place(pose.q,pose.p,(float)g_hudDepthM,(float)aspect);
-        anchor=panel;anchor.center={pose.p[0],pose.p[1],pose.p[2]};
+        home=panel;home.center={pose.p[0],pose.p[1],pose.p[2]};shift={};angles={};
         logf("[board] placed at %.2f %.2f %.2f",panel.center.x,panel.center.y,panel.center.z);
     }
     UiLayout ui={};
@@ -2011,6 +2052,7 @@ static void detour_SlatePass(void* gb, const void* policy, const void* inputs,
     static LONG previousCenter=-1;
     const ULONGLONG uiNow=GetTickCount64();
     const bool playingUI=spatial && room && room->screen==Match;
+    RoomBoard anchor=home;
     if(!playingUI || previousCenter!=serial){previousTick=0;hold={};}
     const bool fresh=playingUI && gameUI(room)->get(ui,uiNow,&previousTick);
     if(fresh){previousUI=ui;previousCenter=serial;}
@@ -2018,6 +2060,11 @@ static void detour_SlatePass(void* gb, const void* policy, const void* inputs,
     else previousTick=0;
     const bool matchFrame=previousTick!=0;
     if(matchFrame){
+        if(ui.battle){
+            touchBus(room)->offset(serial,shift,&angles);
+            anchor.center=home.center+shift;
+            anchor.orient(atan2f(-home.right.z,home.right.x)+angles.yaw,angles.pitch);
+        }
         fit_panels(ui,(const SF_View*)batchView,firstBatch,viewportW,viewportH);
         hold.apply(ui,uiNow);
     }
@@ -2135,7 +2182,7 @@ static void detour_SlatePass(void* gb, const void* policy, const void* inputs,
                        memcmp(shown->layout.panels,ui.panels,sizeof(ui.panels)))++bus->geometry;
                     shown->send(ui,GetTickCount64());
                 }
-                bus->anchor=anchor;bus->aspect=(float)aspect;
+                bus->anchor=anchor;bus->aspect=(float)aspect;bus->layoutCenter=serial;
                 bus->layoutTime=interactive?GetTickCount64():0;
                 InterlockedIncrement(&bus->layoutSeq);
             }

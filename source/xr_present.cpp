@@ -742,20 +742,18 @@ float4 PSMain(VSOut i) : SV_Target
     {
         float2 d = i.uv - g_reticle.xy;
         if (g_flags.y != 0) d.x *= (16.0 / 9.0);
-        float dist = length(d);
+        float dist = abs(d.x)+abs(d.y)*.74;
         float r = g_reticle.z;
-        if (dist <= r * 0.35) {
-            s.rgb = float3(1.0, 0.1, 0.4); // center dot: magenta
-            alpha = 1.0;
-        } else if (dist >= r * 0.75 && dist <= r) {
-            s.rgb = float3(0.0, 0.95, 1.0); // outer ring: bright cyan
+        if (dist <= r) {
+            float3 ink = (dist<r*.38?float3(255,245,247):dist<r*.8?float3(255,0,90):float3(35,31,32))/255.;
+            s.rgb = g_flags.x!=0 ? SrgbToLinear(ink) : ink;
             alpha = 1.0;
         } else if (g_reticle.w > 0.05 && dist >= r * 1.15 && dist <= r * 1.35) {
             float angle = atan2(d.y, d.x);
             float normAngle = (angle + 1.5707963) / 6.2831853;
             if (normAngle < 0.0) normAngle += 1.0;
             if (normAngle <= g_reticle.w) {
-                s.rgb = float3(1.0, 0.95, 0.2); // dwell arc: yellow-gold
+                s.rgb = float3(1.0, 0.0, g_flags.x!=0 ? .102 : .353);
                 alpha = 1.0;
             }
         }
@@ -4483,9 +4481,72 @@ void PublishHeadPose(XrTime displayTime)
     }
 }
 
+struct BoardDrag {
+    int hand=-1;
+    LONG serial=0;
+    float distance=0;
+    RoomPoint start={},shift={},localGrab={},arm={};
+    BoardAngles initial={},grip={};
+    float heading=0;
+    MoveBar bounds={};
+    static BoardAngles direction(RoomPoint d){
+        return {atan2f(-d.x,-d.z),atan2f(d.y,sqrtf(d.x*d.x+d.z*d.z))};
+    }
+    bool update(SpatialControl* room,const MoveBar* bar,const RoomBoard& anchor,int pointer,ULONGLONG now){
+        auto bus=room?touchBus(room):nullptr;
+        auto ray=[](int h,RoomPoint& from,RoomPoint& dir){
+            auto p=g_pvrCtrl.aimPose[h];
+            float inv[]={-p.orientation.x,-p.orientation.y,-p.orientation.z,p.orientation.w};
+            from=RoomPoint{p.position.x,p.position.y,p.position.z}+GloveDraw::aimOrigin(h).view(inv);
+            dir=RoomPoint{0,0,-1}.view(inv);
+        };
+        RoomPoint from,dir;
+        if(hand>=0){
+            if(!bar || serial!=room->center || !g_pvrCtrl.aimValid[hand] || !g_pvrCtrl.triggerDown[hand]){
+                LogLine("[drag] release hand=%d",hand);
+                hand=-1;
+                if(bus)bus->dragTime=now;
+                return false;
+            }
+            ray(hand,from,dir);
+            auto a=direction(dir);
+            float dx=a.yaw-grip.yaw;
+            BoardAngles turn={fmaxf(-1.22f,fminf(1.22f,initial.yaw+atan2f(sinf(dx),cosf(dx)))),
+                              fmaxf(-.70f,fminf(.70f,initial.pitch+a.pitch-grip.pitch))};
+            RoomBoard basis={};basis.orient(heading+turn.yaw,turn.pitch);
+            // Rotate about the grabbed point, not the user's head or board centre.
+            auto delta=from+dir*distance+start*(-1)+arm+basis.worldVector(localGrab)*(-1);
+            bus->move(serial,bounds.limit(shift+delta),turn);
+            bus->dragTime=now;
+            return true;
+        }
+        if(!bar)return false;
+        for(int h=0;h<2;h++){
+            if(!g_pvrCtrl.aimValid[h] || (h!=pointer && !g_pvrCtrl.triggerClicked[h]))continue;
+            ray(h,from,dir);
+            float d;
+            if(!bar->hit(from,dir,d))continue;
+            // Reserve the next trigger edge before the input helper can forward it.
+            bus->dragTime=now;
+            if(g_pvrCtrl.triggerClicked[h] && bus->offset(room->center,shift,&initial)){
+                hand=h;serial=room->center;distance=d;start=from+dir*d;
+                grip=direction(dir);
+                heading=atan2f(-anchor.right.z,anchor.right.x)-initial.yaw;
+                RoomBoard basis={};basis.orient(heading,0);
+                bounds.right=basis.right;bounds.up=basis.up;bounds.normal=basis.right.cross(basis.up);
+                basis.orient(heading+initial.yaw,initial.pitch);
+                arm=start+anchor.center*(-1);
+                localGrab={dotRoom(arm,basis.right),dotRoom(arm,basis.up),dotRoom(arm,basis.right.cross(basis.up))};
+                LogLine("[drag] begin hand=%d distance=%.3f",h,d);
+            }
+            return true;
+        }
+        return false;
+    }
+};
 static void prepareHands(SpatialControl* room,bool playing,bool menu) {
     menuFinger={};menuTap=false;
-    gloves.count=0;
+    gloves.begin();
     static HANDLE cups=CreateEventW(nullptr,TRUE,FALSE,PVR_SELECTION_NAME);
     bool visible=(playing || menu) && room && g.headQNowValid && g.headPosValid && g.fovKnown && g_pvrCtrl.ready;
     static bool wasSelecting=false;
@@ -4499,12 +4560,17 @@ static void prepareHands(SpatialControl* room,bool playing,bool menu) {
         (!room->stickTime || GetTickCount()-(DWORD)room->stickTime>600);
     RoomPoint hand={},dir={};
     bool aim=false;
-    int pointer=g_pvrCtrl.activeHand;
+    static int preferred=-1;
+    if(!visible || (preferred>=0 && !g_pvrCtrl.aimValid[preferred]))preferred=-1;
+    int pointer=preferred>=0?preferred:g_pvrCtrl.activeHand;
     // A light pull lets the other hand take over before confirmation.
     if(g_pvrCtrl.triggerValue[0]>.12f && g_pvrCtrl.triggerValue[1]<.1f && g_pvrCtrl.aimValid[0]) pointer=0;
     if(g_pvrCtrl.triggerValue[1]>.12f && g_pvrCtrl.triggerValue[0]<.1f && g_pvrCtrl.aimValid[1]) pointer=1;
+    if(visible)preferred=pointer;
     static Finger fingers[2];
     static FingerFilter filtering[2];
+    static RoomPoint lastChoiceTip[2]={};
+    static bool choiceHeld[2]={};
     static ULONGLONG lastTap=0;
     auto bus=room?touchBus(room):nullptr;
     ULONGLONG now=GetTickCount64();
@@ -4525,6 +4591,8 @@ static void prepareHands(SpatialControl* room,bool playing,bool menu) {
     static DWORD lastGeometry=0;
     RoomBoard anchor={};
     float aspect=0;
+    MoveBar bar={};
+    bool barVisible=false;
     if(canTouch && menu){
         auto& p=g.panel;
         auto pos=p.anchor.position;
@@ -4540,14 +4608,33 @@ static void prepareHands(SpatialControl* room,bool playing,bool menu) {
             if(serial&1)continue;
             MemoryBarrier();
             anchor=bus->anchor;aspect=bus->aspect;
+            auto center=bus->layoutCenter;
             geometry=bus->geometry;
             auto stamp=bus->layoutTime;
             bool live=shownUI(room)->get(ui,now);
             MemoryBarrier();
             if(serial!=bus->layoutSeq)continue;
             const auto checked=GetTickCount64();
-            canTouch=live && ui.count && anchor.valid && aspect>0 && checked>=stamp && checked-stamp<110 && stamp;
+            bool shown=live && anchor.valid && aspect>0 && checked>=stamp && checked-stamp<110 && stamp && center==room->center;
+            barVisible=shown && ui.battle && bar.locate(ui.panels,anchor,aspect);
+            canTouch=shown && ui.count;
             break;
+        }
+    }
+    static BoardDrag drag;
+    bool barHot=drag.update(room,barVisible?&bar:nullptr,anchor,pointer,now);
+    RoomPoint head={g.headPos[0],g.headPos[1],g.headPos[2]};
+    if(barVisible)gloves.handle(bar,head,g.headQNow,barHot,drag.hand>=0);
+    if(barHot || (bus && bus->dragTime && now-bus->dragTime<140)){
+        canTouch=false;selecting=false;
+        if(barHot && drag.hand<0 && pointer>=0 && g_pvrCtrl.aimValid[pointer]){
+            auto p=g_pvrCtrl.aimPose[pointer];
+            float inv[]={-p.orientation.x,-p.orientation.y,-p.orientation.z,p.orientation.w};
+            auto from=RoomPoint{p.position.x,p.position.y,p.position.z}+GloveDraw::aimOrigin(pointer).view(inv);
+            auto forward=RoomPoint{0,0,-1}.view(inv);
+            float distance;
+            if(bar.hit(from,forward,distance) && distance>0)
+                gloves.beam((from+head*(-1)).view(g.headQNow),(from+forward*distance+head*(-1)).view(g.headQNow));
         }
     }
     for(int j=0;j<2;j++)if(!canTouch || geometry!=lastGeometry || !g_pvrCtrl.aimValid[j])fingers[j]=Finger{};
@@ -4564,15 +4651,20 @@ static void prepareHands(SpatialControl* room,bool playing,bool menu) {
         auto target=(tracked&(1u<<h))?packet.hand[h]:basicFingers(g_pvrCtrl.triggerValue[h],g_pvrCtrl.handGrip[h]);
         auto handPose=filtering[h].update(target,now);
         RoomPoint indexTip=GloveDraw::fingertip(handPose,h);
-        if(active){aim=true;hand=origin+axis(indexTip);dir=back*(-1);}
+        if(active){aim=true;hand=origin+axis(GloveDraw::aimOrigin(h));dir=back*(-1);}
         RoomPoint handBase={p.position.x,p.position.y,p.position.z};
         RoomPoint tip=handBase+indexTip.view(inv);
+        // A redraw during Reroll can temporarily remove both nav widgets.
+        // Do not re-arm a resting fingertip just because the page returned.
+        RoomPoint travel=tip+lastChoiceTip[h]*(-1);
+        if(dotRoom(travel,travel)>.04f*.04f)choiceHeld[h]=false;
         bool contact=false;
         if(canTouch && pointingFinger(handPose.curl[1],g_pvrCtrl.triggerValue[h])){
             float u=0,v=0;
             bool tap=fingers[h].sample(anchor,aspect,tip,now,u,v,contact,ui.panels,&ui);
             auto button=contact?ui.hit(u,v):nullptr;
             tap=fingers[h].onButton(button?button->id:0,tap,ui.panels);
+            if(ui.deliberate(button) && choiceHeld[h])tap=false;
             if(!button)contact=false;
             if(contact){
                 if(!nearUI || (tap && now-lastTap>300)){
@@ -4581,6 +4673,7 @@ static void prepareHands(SpatialControl* room,bool playing,bool menu) {
                 }
                 if(tap && now-lastTap>300){
                     lastTap=now;
+                    if(ui.deliberate(button)){lastChoiceTip[h]=tip;choiceHeld[h]=true;}
                     if(menu)menuTap=true;
                     else {
                         InterlockedIncrement(&bus->tapSeq);
@@ -4593,18 +4686,21 @@ static void prepareHands(SpatialControl* room,bool playing,bool menu) {
                 }
             }
         }else fingers[h]=Finger{};
-        if(canTouch && !menu && !choosing && !nearUI && pointer==h){
+        if(canTouch && !menu && !nearUI && pointer==h && (!choosing || selecting)){
             // Keep the projected cursor fixed while the index curls to click.
             auto start=handBase+RoomPoint{h?.00324f:-.00324f,-.003f,-.03f}.view(inv);
             if(focus.cast(ui,anchor,aspect,start,RoomPoint{0,0,-1}.view(inv))){
                 focusHand=h;
-                beamStart=origin+axis(indexTip);
+                beamStart=origin+axis(GloveDraw::aimOrigin(h));
                 beamEnd=(focus.point+RoomPoint{-g.headPos[0],-g.headPos[1],-g.headPos[2]}).view(g.headQNow);
             }
         }
-        gloves.hand(origin,axis({1,0,0}),axis({0,1,0}),back,h,handPose,active && !contact,active && room->hovered,contact);
+        gloves.hand(origin,axis({1,0,0}),axis({0,1,0}),back,h,handPose,false,false,contact);
     }
-    if(nearUI || now-lastTap<180)aim=false;
+    // Resolve both fingertips and the visible panel first, then draw just one ray.
+    if(focus.id || now-lastTap<180)aim=false;
+    if(aim)gloves.beam(hand,hand+dir*1.15f,true,room->hovered && room->enabled &&
+                       bus->rayHand==DWORD(pointer+1) && now-bus->rayTime<100 && bus->rayTime>bus->raySince);
     if(menu)menuFinger=focus;
     if(focus.id){
         if(!nearUI)gloves.beam(beamStart,beamEnd);
@@ -4613,6 +4709,7 @@ static void prepareHands(SpatialControl* room,bool playing,bool menu) {
     static unsigned lastId=0;
     static ULONGLONG buzz=0;
     if(lastId!=focus.id && focus.id && now-buzz>110){
+        if(ui.isChoice(focus.id))LogLine("[choice] %s hand=%d id=%u uv=%.3f %.3f",nearUI?"near":"ray",focusHand,focus.id,focus.u,focus.v);
         PvrTriggerHaptic(g.session,focusHand,.012f,.13f);
         buzz=now;
     }
@@ -4624,6 +4721,10 @@ static void prepareHands(SpatialControl* room,bool playing,bool menu) {
         bus->pointerGeometry=geometry;
         InterlockedIncrement(&cursor->seq);
         InterlockedIncrement(&room->seq);
+        if(aim && (!room->enabled || bus->rayHand!=DWORD(pointer+1))){
+            bus->raySince=now;
+            bus->rayHand=pointer+1;
+        }
         room->enabled=aim;
         room->time=GetTickCount64();
         memcpy(room->hand,&hand,12);memcpy(room->dir,&dir,12);
@@ -4788,7 +4889,7 @@ void RenderOneFrame()
         PvrGetFileAttributes(pvr_path("ui_frame"))==INVALID_FILE_ATTRIBUTES;
     if(menuHands)EnsurePanelAnchor(g.panel);
     prepareHands(room,!cinema && g.panel.modeSwitched,menuHands);
-    menuHands=menuHands && gloves.count>0;
+    menuHands=menuHands && gloves.suit.tracked!=0;
     // Movement telemetry: says whether a stick push actually became a key event, and to
     // which window it went.  Without it "the stick does nothing" cannot be split into
     // "no input reached us" vs "the game ignored the synthetic key".

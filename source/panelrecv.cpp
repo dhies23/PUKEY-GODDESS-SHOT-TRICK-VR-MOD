@@ -183,7 +183,7 @@ static void DrawReticleOnPanel(unsigned char* dst, size_t dstPitch, int px, int 
     const int rOuter = 26;
     const int rInner = 8;
 
-    // Draw bright cyan ring + magenta center dot
+    // Match the inked diamond in the headset.
     for (int dy = -rOuter; dy <= rOuter; ++dy) {
         int y = py + dy;
         if (y < 0 || y >= (int)kPanelH) continue;
@@ -193,20 +193,16 @@ static void DrawReticleOnPanel(unsigned char* dst, size_t dstPitch, int px, int 
             int x = px + dx;
             if (x < 0 || x >= (int)kPanelW) continue;
 
-            const double dist = sqrt((double)(dx * dx + dy * dy));
+            const double dist = abs(dx)+.74*abs(dy);
             unsigned char* p = row + x * 4;
 
-            // Center red/magenta dot
             if (dist <= (double)rInner) {
-                p[0] = 80;   // B
-                p[1] = 30;   // G
-                p[2] = 255;  // R
+                p[0]=247;p[1]=245;p[2]=255;
             }
-            // Inner cyan reticle ring
-            else if (dist >= (double)(r - 3) && dist <= (double)(r + 3)) {
-                p[0] = 255;  // B
-                p[1] = 230;  // G
-                p[2] = 0;    // R
+            else if (dist <= r-3) {
+                p[0]=90;p[1]=0;p[2]=255;
+            } else if (dist <= r) {
+                p[0]=32;p[1]=31;p[2]=35;
             }
             // Progress arc/ring for Dwell Click
             else if (progress > 0.05f && dist >= (double)(rOuter - 4) && dist <= (double)rOuter) {
@@ -218,9 +214,7 @@ static void DrawReticleOnPanel(unsigned char* dst, size_t dstPitch, int px, int 
                 normAngle /= (2.0 * 3.14159265358979323846);
 
                 if (normAngle <= (double)progress) {
-                    p[0] = 50;   // B
-                    p[1] = 255;  // G
-                    p[2] = 255;  // R: bright yellow/green progress indicator
+                    p[0]=90;p[1]=0;p[2]=255;
                 }
             }
         }

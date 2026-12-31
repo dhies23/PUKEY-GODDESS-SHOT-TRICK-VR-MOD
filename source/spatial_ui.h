@@ -54,9 +54,20 @@ inline bool readHand(const SpatialControl* c,RoomPoint& hand,RoomPoint& dir,ULON
     return n==c->seq && length>.98f && length<1.02f &&
         hand.x*hand.x+hand.y*hand.y+hand.z*hand.z<4;
 }
+inline float dotRoom(RoomPoint a,RoomPoint b){return a.x*b.x+a.y*b.y+a.z*b.z;}
+inline RoomPoint unitRoom(RoomPoint v){return v*(1/sqrtf(dotRoom(v,v)));}
+struct BoardAngles { float yaw,pitch; };
 struct RoomBoard {
     bool valid=false;
     RoomPoint center,right,up;
+    // Roll stays level. The same basis drives Slate, the handle and hit tests.
+    void orient(float heading,float pitch){
+        right={cosf(heading),0,-sinf(heading)};
+        up={sinf(heading)*sinf(pitch),cosf(pitch),cosf(heading)*sinf(pitch)};
+    }
+    RoomPoint worldVector(RoomPoint local)const{
+        return right*local.x+up*local.y+right.cross(up)*local.z;
+    }
     void place(const float* q,const float* p,float depth,float aspect) {
         float yaw=atan2f(2*(q[3]*q[1]+q[0]*q[2]),1-2*(q[1]*q[1]+q[0]*q[0]));
         float s=sinf(yaw),c=cosf(yaw);
@@ -100,8 +111,7 @@ struct Tile {
             m[4*i+2]=(t==0?.002f:-.002f)*(y[i]-(i==3?edge:0));
     }
     RoomBoard plane(const RoomBoard& anchor,float aspect) const {
-        RoomPoint right=anchor.right*(1/sqrtf(anchor.right.x*anchor.right.x+anchor.right.z*anchor.right.z));
-        RoomPoint up={0,1,0},back=right.cross(up);
+        RoomPoint right=unitRoom(anchor.right),up=unitRoom(anchor.up),back=right.cross(up);
         // anchor is the user's level origin, not the previous full-screen board.
         RoomPoint mid=anchor.center+right*x+up*y+back*(-z);
         RoomPoint a=(right*cosf(yaw)+back*(-sinf(yaw)))*(.5f*width/(r-l));
@@ -130,11 +140,68 @@ struct TouchBus {
     // Layout writer, then presenter. Unlike layoutSeq these change only when
     // the displayed planes change or input resumes after an interruption.
     DWORD geometry,tapGeometry,pointerGeometry;
+    DWORD rayHand;
+    ULONGLONG raySince;
+    // Presenter owns this translation, Slate owns the displayed anchor above.
+    volatile LONG moveSeq;
+    LONG moveCenter;
+    RoomPoint translation;
+    LONG layoutCenter;
+    volatile ULONGLONG dragTime;
+    BoardAngles angles;
+    void move(LONG serial,RoomPoint shift,BoardAngles orientation={}){
+        InterlockedIncrement(&moveSeq);
+        moveCenter=serial;translation=shift;angles=orientation;
+        InterlockedIncrement(&moveSeq);
+    }
+    bool offset(LONG serial,RoomPoint& out,BoardAngles* orientation=nullptr)const{
+        LONG n=moveSeq;
+        if(n&1)return false;
+        MemoryBarrier();
+        RoomPoint v=moveCenter==serial?translation:RoomPoint{};
+        BoardAngles a=moveCenter==serial?angles:BoardAngles{};
+        MemoryBarrier();
+        if(n!=moveSeq || !(v.x*v.x+v.y*v.y+v.z*v.z<2.25f))return false;
+        if(!(fabsf(a.yaw)<=1.4f && fabsf(a.pitch)<=.9f))return false;
+        out=v;if(orientation)*orientation=a;return true;
+    }
 };
+static_assert(offsetof(TouchBus,dragTime)==136,"drag helper ABI");
+static_assert(offsetof(TouchBus,raySince)==104,"glass ray start ABI");
 static_assert(offsetof(TouchBus,tapSeq)==56 && offsetof(TouchBus,tapTime)==72,"touch ABI");
 static_assert(offsetof(TouchBus,geometry)==88 && offsetof(TouchBus,pointerGeometry)==96 && sizeof(TouchBus)<=192,"panel geometry ABI");
 inline TouchBus* touchBus(SpatialControl* room){return (TouchBus*)(room+1);}
-inline float dotRoom(RoomPoint a,RoomPoint b){return a.x*b.x+a.y*b.y+a.z*b.z;}
+struct MoveBar {
+    RoomPoint center,right,up,normal;
+    bool locate(const Tile* layout,const RoomBoard& anchor,float aspect){
+        for(int j=0;j<tileCount;j++){
+            auto& s=layout[j];
+            if(!s.active() || s.b!=1 || s.l>.5f || s.r<=.5f)continue;
+            auto plane=s.plane(anchor,aspect);
+            right=plane.right*(1/sqrtf(dotRoom(plane.right,plane.right)));
+            up=unitRoom(plane.up);normal=right.cross(up);
+            center=plane.center+plane.up*(-1)+up*(-.026f);
+            return true;
+        }
+        return false;
+    }
+    bool hit(RoomPoint from,RoomPoint direction,float& distance)const{
+        RoomPoint d=from+center*(-1);
+        auto inside=[&](RoomPoint a){
+            return fabsf(dotRoom(a,right))<=.077f && fabsf(dotRoom(a,up))<=.018f;
+        };
+        if(inside(d) && fabsf(dotRoom(d,normal))<.047f){distance=0;return true;}
+        float slope=dotRoom(direction,normal);
+        if(slope>=-.05f)return false;
+        distance=-dotRoom(d,normal)/slope;
+        return distance>0 && distance<1.8f && inside(d+direction*distance);
+    }
+    RoomPoint limit(RoomPoint shift)const{
+        auto clamp=[](float v,float lo,float hi){return fmaxf(lo,fminf(v,hi));};
+        return right*clamp(dotRoom(shift,right),-.65f,.65f)+up*clamp(shift.y,-.45f,.60f)
+             + normal*clamp(dotRoom(shift,normal),-.85f,.18f);
+    }
+};
 struct UiRect {
     float l,t,r,b;
     unsigned id;
@@ -147,19 +214,72 @@ struct UiLayout {
     float dialogueBottom;
     bool grouped,fullPage;
     UiRect counter,conversation;
-    void add(float l,float t,float r,float b,unsigned id){
-        if(!id || count>=44 || !(r-l>.003f && b-t>.005f && r-l<.75f && b-t<.60f))return;
+    unsigned choice[2];
+    unsigned duel,statusButton,raised;
+    // 0 = regular button. Cards store clockwise degrees + 90 in pixel space.
+    BYTE card[44];
+    float cardAspect;
+    float duelX,duelY;
+    bool battle,cardPage,exploring;
+    BYTE handPage; // one-based, zero until the active slot is verified
+    bool isChoice(unsigned id)const{return id && (id==choice[0] || id==choice[1]);}
+    bool deliberate(const UiRect* a)const{
+        return a && (isChoice(a->id) || a->id==duel || a->id==statusButton || card[a-buttons]);
+    }
+    void addCard(float x,float y,float w,float h,float angle,float aspect,unsigned id,bool focused){
+        if(count>=44 || !(x>0 && x<1 && y>0 && y<1 && w>.015f && w<.36f && h>.03f && h<.7f &&
+            fabsf(angle)<1.1f && aspect>.5f && aspect<5))return;
+        cardAspect=aspect;
+        card[count]=BYTE(90+roundf(angle*57.29578f));
+        buttons[count++]={x-w*.5f,y-h*.5f,x+w*.5f,y+h*.5f,id};
+        if(focused)raised=id;
+        grouped=fullPage=true;
+    }
+    void add(float l,float t,float r,float b,unsigned id,int side=-1,bool wrapper=false){
+        if(!id || !(r-l>.003f && b-t>.005f))return;
+        if(side<0){
+            if(count>=44 || r-l>=.75f || b-t>=.60f)return;
+        }else if(side>1 || r-l>.42f || b-t>.85f)return;
         l=fmaxf(0,l);t=fmaxf(0,t);r=fminf(1,r);b=fminf(1,b);
         if(r-l<.003f || b-t<.005f)return;
+        if(side>=0){
+            // A sliver of the entering animation is not an actionable hand.
+            if(r-l<.085f || b-t<.105f || (side==0?r>.46f:l<.54f))return;
+            if(choice[side]){
+                if(wrapper)for(unsigned i=0;i<count;i++)if(buttons[i].id==choice[side]){
+                    buttons[i]={l,t,r,b,id};choice[side]=id;break;
+                }
+                return;
+            }
+            choice[side]=id;
+            fullPage=grouped=true;
+            if(count==44)--count;
+            for(unsigned i=count;i>0;--i){buttons[i]=buttons[i-1];card[i]=card[i-1];}
+            card[0]=0;
+            buttons[0]={l,t,r,b,id};
+            ++count;
+            return;
+        }
         buttons[count++]={l,t,r,b,id};
     }
     const UiRect* hit(float u,float v)const{
         const UiRect* best=nullptr;
+        const UiRect* pick=nullptr;float score=1e8f;
         for(unsigned i=0;i<count;i++){
             auto& a=buttons[i];
+            if(card[i]){
+                float rad=(int(card[i])-90)*.017453293f;
+                float dx=(2*u-a.l-a.r)*cardAspect,dy=2*v-a.t-a.b;
+                float x=(dx*cosf(rad)+dy*sinf(rad))/((a.r-a.l)*cardAspect);
+                float y=(dy*cosf(rad)-dx*sinf(rad))/(a.b-a.t);
+                if(fabsf(x)<=1 && fabsf(y)<=1 && x*x+y*y<score){score=x*x+y*y;pick=&a;}
+                continue;
+            }
+            if(a.id==statusButton && a.contains(u,v))return &a;
+            if((a.id==choice[0] || a.id==choice[1]) && a.contains(u,v))return &a;
             if(a.contains(u,v) && (!best || (a.r-a.l)*(a.b-a.t)<(best->r-best->l)*(best->b-best->t)))best=&a;
         }
-        return best;
+        return pick?pick:best;
     }
     float cut(float base,bool vertical,float range,float lo=0,float hi=1)const{
         float best=base,score=1e8f;
@@ -251,6 +371,8 @@ struct Finger {
     RoomPoint origin={};
     bool held=false;
     ULONGLONG last=0;
+    unsigned resting=0;
+    ULONGLONG restSince=0;
     bool onButton(unsigned id,bool tap,const Tile* layout){
         if(!id || (target && target!=id)){armed=-1;target=0;return false;}
         if(tap)return target==id;
@@ -259,6 +381,7 @@ struct Finger {
     }
     bool sample(const RoomBoard& anchor,float aspect,RoomPoint tip,ULONGLONG now,float& u,float& v,
                 bool& inRange,const Tile* layout=tiles,const UiLayout* ui=nullptr){
+        if(now-last>95)resting=0;
         int prev=now-last<=95?armed:-1;
         if(prev>=0 && (memcmp(&surface,&layout[prev],sizeof(Tile)) ||
                        memcmp(&origin,&anchor.center,sizeof(origin))))prev=-1;
@@ -279,14 +402,16 @@ struct Finger {
             if(!(x>=s.l && x<s.r && y>=s.t && y<s.b))continue;
             float gap=0;
             if(ui && !ui->hit(x,y)){
-                float scale=s.width/(s.r-s.l),best=.008f*.008f,ux=0,vy=0;
+                float scale=s.width/(s.r-s.l),best=1.f,ux=0,vy=0;
                 bool found=false;
                 for(unsigned k=0;k<ui->count;k++){
                     auto& a=ui->buttons[k];
+                    if(ui->card[k])continue; // Never snap into an adjacent fanned card.
                     float l=fmaxf(a.l,s.l),r=fminf(a.r,s.r),t=fmaxf(a.t,s.t),b=fminf(a.b,s.b);
                     if(l>=r || t>=b)continue;
                     float dx=scale*(x-fmaxf(l,fminf(x,r))),dy=scale*(y-fmaxf(t,fminf(y,b)))/aspect;
-                    if(dx*dx+dy*dy>=best)continue;
+                    float pad=ui->deliberate(&a)?.019f:.008f;
+                    if(dx*dx+dy*dy>=fminf(best,pad*pad))continue;
                     best=dx*dx+dy*dy;found=true;
                     ux=fmaxf(l+.2f*(r-l),fminf(x,r-.2f*(r-l)));
                     vy=fmaxf(t+.2f*(b-t),fminf(y,b-.2f*(b-t)));
@@ -297,10 +422,22 @@ struct Finger {
             float cost=fabsf(d)+gap;
             if(cost<score){score=cost;pick=i;depth=d;u=x;v=y;}
         }
-        if(pick<0){target=0;return false;}
+        if(pick<0){target=resting=0;return false;}
         inRange=true;
-        if(depth>=.032f)held=false;
+        auto button=ui?ui->hit(u,v):nullptr;
+        bool choice=ui && ui->deliberate(button);
+        if(depth>=(choice?.045f:.032f))held=false;
         if(held)return false;
+        if(choice && depth<=.023f){
+            // A user can slide onto the side label without crossing the
+            // plane's front band. Require continuous contact in that case.
+            if(resting!=button->id){resting=button->id;restSince=now;}
+            if((prev==pick && target==button->id) || (depth>=-.035f && now-restSince>=55)){
+                target=button->id;held=true;resting=0;return true;
+            }
+            return false;
+        }
+        resting=0;
         if(depth>=.018f || prev==pick){
             if(prev!=pick)target=0;
             if(depth<=.010f){held=true;return true;}
@@ -336,6 +473,8 @@ struct UiMailbox{
     }
 };
 static_assert(offsetof(UiMailbox,layout)==16 && sizeof(UiRect)==20,"Python widget ABI");
+static_assert(offsetof(UiMailbox,layout)+offsetof(UiLayout,choice)==1128,"choice identity ABI");
+static_assert(offsetof(UiMailbox,layout)+offsetof(UiLayout,duel)==1136 && offsetof(UiLayout,card)==1132,"card helper ABI");
 struct UiPointer{volatile LONG seq;unsigned id;float u,v;ULONGLONG tick;};
 static_assert(sizeof(UiMailbox)<=1216 && sizeof(UiPointer)==24,"UI mapping");
 inline UiMailbox* gameUI(SpatialControl* c){return (UiMailbox*)((BYTE*)c+256);}
@@ -345,6 +484,24 @@ inline UiPointer* pointerUI(SpatialControl* c){return (UiPointer*)((BYTE*)c+2776
 // 0 = no sample, 1 = full-width menu, 2 = stereo, 3 = duplicated movie.
 static_assert(2776+sizeof(UiPointer)<=2816 && 1024+2816+sizeof(LONG)<=4096,"desktop state ABI");
 inline volatile LONG* desktopState(SpatialControl* c){return (volatile LONG*)((BYTE*)c+2816);}
+// The Draw thread owns this snapshot. No game pointer crosses the process boundary.
+struct GlassSample {
+    DWORD count,selected,mode;
+};
+struct GlassMailbox {
+    volatile LONG seq;
+    DWORD pid;
+    ULONGLONG tick;
+    GlassSample value;
+    void send(GlassSample v,ULONGLONG now){
+        InterlockedIncrement(&seq);
+        pid=GetCurrentProcessId();tick=now;value=v;
+        InterlockedIncrement(&seq);
+    }
+};
+static_assert(offsetof(GlassMailbox,value)==16 && sizeof(GlassMailbox)==32,"glass helper ABI");
+static_assert(3856+sizeof(GlassMailbox)<=4096,"head mapping bounds");
+inline GlassMailbox* glassMailbox(void* base){return (GlassMailbox*)((BYTE*)base+3856);}
 struct UiHit{
     unsigned id=0;float u=0,v=0,d=10;RoomPoint point={};
     bool cast(const UiLayout& ui,const RoomBoard& anchor,float aspect,RoomPoint start,RoomPoint dir){

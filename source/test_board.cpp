@@ -46,7 +46,7 @@ static void check_scene_entry(SF_View* view)
     pvr_mode_write(world_view(),1);
     g_lastM00=.695f;
     auto bus=touchBus(room);
-    UiLayout ui={},shown={};
+    UiLayout ui={},shown={};ui.battle=true;
     ui.add(.4f,.4f,.6f,.6f,7);
     ui.arrange();
     for(int i=0;i<100;i++){
@@ -85,6 +85,25 @@ static void check_scene_entry(SF_View* view)
     check(2560,1440,true,1,2,view);
     assert(bus->layoutTime && bus->geometry!=before);
     puts("PASS hidden panel invalidates touch, unchanged geometry stays stable");
+    auto home=bus->anchor.center;
+    before=bus->geometry;
+    bus->move(room->center,{.125f,.03f,-.08f},{.22f,.15f});
+    check(2560,1440,true,1,2,view);
+    assert(bus->geometry!=before && fabsf(bus->anchor.center.x-home.x-.125f)<.0001f);
+    assert(fabsf(bus->anchor.right.z+sinf(.22f))<.0001f && fabsf(bus->anchor.up.y-cosf(.15f))<.0001f);
+    ui.battle=false;gameUI(room)->send(ui,GetTickCount64());check(2560,1440,true,1,2,view);
+    assert(fabsf(bus->anchor.center.x-home.x)<.0001f && bus->anchor.right.z==0);
+    ui.battle=true;gameUI(room)->send(ui,GetTickCount64());check(2560,1440,true,1,2,view);
+    before=bus->geometry;
+    InterlockedIncrement(&bus->moveSeq);
+    check(2560,1440,true,1,2,view);
+    assert(bus->geometry==before);
+    InterlockedIncrement(&bus->moveSeq);
+    InterlockedIncrement(&room->center);
+    check(2560,1440,true,1,2,view);
+    assert(bus->geometry!=before && bus->layoutCenter==room->center);
+    assert(fabsf(bus->anchor.center.x-home.x)<.0001f && bus->anchor.right.z==0 && bus->anchor.up.z==0);
+    puts("PASS stereo anchor translation, concurrent movement and recenter without stale offsets");
     for(int film=0;film<2;film++){
         g_film=film;
         if(!film)pvr_ap_publish(g_ap,1,GetTickCount64()-500,q,p,0);
@@ -122,6 +141,17 @@ static void check_scene_entry(SF_View* view)
     FVec3 source={},direction={};
     assert(glassProject(room,nullptr,&source,&direction));
     assert(direction.X==1 && bus->rayTime>=room->time);
+    for(float handX:{-.16f,.16f})for(float cupX:{-.24f,0.f,.24f}){
+        room->hand[0]=handX;room->hand[1]=-.10f;room->hand[2]=-.28f;
+        RoomPoint d={cupX-handX,-.12f,-.72f};
+        d=d*(1/sqrtf(dotRoom(d,d)));
+        memcpy(room->dir,&d,sizeof(d));room->time=GetTickCount64();
+        assert(glassProject(room,nullptr,&source,&direction));
+        double distance=(100-source.X)/direction.X;
+        assert(distance>0 && fabs(source.Y+distance*direction.Y-100*cupX)<.01);
+        assert(fabs(source.Z+distance*direction.Z+22)<.01);
+    }
+    puts("PASS both controller origins, native world rays intersect left/center/right glass fixtures");
     room->enabled=0;
     assert(!glassProject(room,nullptr,&source,&direction));
     puts("PASS controller glass ray and native fallback with read-only head pose");

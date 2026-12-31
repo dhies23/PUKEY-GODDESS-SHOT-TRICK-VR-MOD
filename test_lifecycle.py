@@ -49,6 +49,9 @@ def run():
                 invalid.stop()
                 kill.assert_not_called()
                 assert not invalid._game and not invalid._pre
+            if '--offline' in sys.argv:
+                print('SKIP live helper and SteamVR session: offline build')
+                return
             b=boot.Boot(say=print)
             b._pre=subprocess.Popen([sys.executable,'-c','import time;time.sleep(45)'])
             try:

@@ -3,7 +3,11 @@
 #include <cassert>
 #include <cstdio>
 #define PVR_FRAME_NAME L"Local\\PukeVRMockInputTest"
+#define PVR_SELECTION_NAME L"Local\\PukeVRMockDeliverySelection"
+// Only post to this test's message window. Never type in a running game.
+#define SendInput(...) 0
 #include "pvr_controller.h"
+#undef SendInput
 #include "uipipe_head.h"
 static WPARAM received=0;
 static int downs=0, ups=0;
@@ -15,7 +19,13 @@ static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
 }
 static void pump(unsigned ms) {
  auto end=GetTickCount64()+ms;
- do { PvrPumpKeys(); MSG m; while(PeekMessageW(&m,nullptr,0,0,PM_REMOVE)){TranslateMessage(&m);DispatchMessageW(&m);} Sleep(1); } while(GetTickCount64()<end);
+ for(;;){
+     // A preempted Sleep can straddle both the key-up deadline and end.
+     auto now=GetTickCount64();PvrPumpKeys(now);
+     MSG m;while(PeekMessageW(&m,nullptr,0,0,PM_REMOVE)){TranslateMessage(&m);DispatchMessageW(&m);}
+     if(now>=end)break;
+     Sleep(1);
+ }
 }
 static float trigger=0; static bool active=true, a=false; static XrResult syncResult=XR_SUCCESS;
 static XrVector2f stick={};

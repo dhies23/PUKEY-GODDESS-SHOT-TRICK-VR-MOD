@@ -1,13 +1,147 @@
 """Read-only selection feedback for bar events and matches."""
 import ctypes as c
-import math
 import struct
 import time
 import win32api, win32gui, win32process, win32event, atexit
-from game_paths import BUILDS
 
 
-def panel_click(window,u,v,still_valid):
+
+def choice_bounds(room,ident):
+    # UiMailbox::layout.choice identifies the hand independently of its position.
+    table=room+256
+    seq,_,_,count=struct.unpack('<IIQI',c.string_at(table,20))
+    if seq&1 or count>44:return None
+    ids=struct.unpack('<II',c.string_at(table+1128,8))
+    if not ident or ident not in ids:return None
+    sides=[None,None]
+    for i in range(count):
+        l,t,r,b,key=struct.unpack('<ffffI',c.string_at(table+20+20*i,20))
+        if key and key in ids:sides[ids.index(key)]=(l,t,r,b)
+    side=ids.index(ident)
+    if not sides[side] or c.c_uint32.from_address(table).value!=seq:return None
+    return side,sides[side],sides[1-side]
+
+
+def hand_target(room,ident):
+    table=room+256
+    seq,_,_,count=struct.unpack('<IIQI',c.string_at(table,20))
+    if not ident or seq&1 or count>44:return None
+    duel,status,raised=struct.unpack('<III',c.string_at(table+1136,12))
+    cards=c.string_at(table+1148,count)
+    if ident not in (duel,status) and not any(cards):return None
+    order=[]
+    target=None
+    for i in range(count):
+        l,t,r,b,key=struct.unpack('<ffffI',c.string_at(table+20+20*i,20))
+        if cards[i]:order.append((l+r,key))
+        if key==ident and (cards[i] or key in (duel,status)):
+            kind='card' if cards[i] else 'duel' if key==duel else 'status'
+            target=kind,(l,t,r,b)
+    if not target:return None
+    kind,(l,t,r,b)=target
+    point=((l+r)*.5,(t+b)*.5)
+    if kind=='duel':
+        # The painted label moves on focus; its centred NavButton does not.
+        x,y=struct.unpack('<ff',c.string_at(table+1196,8))
+        if 0<x<1 and 0<y<1:point=(x,y)
+    if c.c_uint32.from_address(table).value!=seq:return None
+    return kind,(l,t,r,b),point,raised,tuple(k for _,k in sorted(order))
+
+
+def pulse(p,key):
+    vk,sc=p.SCAN[key]
+    if not p._key(vk,sc,True):return False
+    p._key_state[key]=True
+    try:time.sleep(.046)
+    finally:
+        if p._key(vk,sc,False):p._key_state[key]=False
+    return not p._key_state[key]
+
+
+def navigate_hand(p,window,room,ident,target,valid):
+    kind,_,point,_,order=target
+    def current():
+        a=hand_target(room,ident)
+        if not a or a[0]!=kind or a[4]!=order or not valid() or any(p._key_state.values()):return None
+        return a
+    def wait_focus(previous):
+        end=time.monotonic()+.16
+        while True:
+            time.sleep(.012)
+            a=current()
+            if not a or a[3]!=previous or time.monotonic()>=end:return a
+    a=current()
+    if not a:return False
+    if kind=='status':return panel_click(window,*point,valid)
+    if a[3]!=ident:
+        if not panel_click(window,*point,valid,hover=True):return False
+        a=wait_focus(a[3])
+    # Follow BeforeStart's explicit card neighbours. Do not send a second
+    # navigation key until the game has actually lifted the next card.
+    for _ in range(len(order)+1):
+        if not a:return False
+        focused=a[3]
+        if focused==ident:return pulse(p,'Space')
+        if not focused:
+            # No detectable lift: address just the underlying button. The
+            # duel handler itself checks Focused after its one-frame delay.
+            return panel_click(window,*a[2],valid)
+        if focused not in order:return False
+        pos=order.index(focused)
+        key='D' if kind=='duel' or order.index(ident)>pos else 'A'
+        if not pulse(p,key):return False
+        a=wait_focus(focused)
+        if not a or a[3]==focused:return False
+        if not a[3]:
+            if kind!='duel' or pos!=len(order)-1:return False
+            time.sleep(.055)
+            a=current()
+            return bool(a and not a[3] and pulse(p,'Space'))
+    return False
+
+
+def navigate_choice(p,window,room,ident,side,valid):
+    # IMC_Menu maps A/D to MenuLeft/Right and Space to MenuSelect. UINav
+    # moves the pointer to the focused button's centre (DefaultUINavSettings).
+    def focused(bounds):
+        _,(l,t,r,b),other=bounds
+        _,_,w,h=win32gui.GetClientRect(window)
+        if not w or not h:return False
+        x,y=win32gui.ScreenToClient(window,win32gui.GetCursorPos())
+        centered=l+.15*(r-l)<=x/w<=r-.15*(r-l) and t<=y/h<=b+.03
+        # A confined cursor may not reach the right hand on a 4K mirror.
+        # Check for the 60/1080 vertical lift seen during Focus_Hand instead.
+        if other and min(t,other[1])>.46 and max(t,other[1])<.63:
+            if .03<abs(t-other[1])<.09:return t<other[1]
+        return centered
+
+    def current():
+        bounds=choice_bounds(room,ident)
+        if not bounds or bounds[0]!=side or not valid():return None
+        if any(p._key_state.values()):return None
+        return bounds
+
+    bounds=current()
+    if not bounds:return False
+    for key in (('D','Right') if side else ('A','Left')):
+        if focused(bounds):break
+        if not pulse(p,key):return False
+        deadline=time.monotonic()+.15
+        while time.monotonic()<deadline:
+            time.sleep(.012)
+            bounds=current()
+            if not bounds:return False
+            if focused(bounds):break
+    bounds=current()
+    return bool(bounds and focused(bounds) and pulse(p,'Space'))
+
+
+def dragging(room,now):
+    stamp=c.c_uint64.from_address(room+200).value
+    return stamp and -16<=now-stamp<140
+
+
+def panel_click(window,u,v,still_valid,hover=False):
     # Slate tests the original full client, even if a scaled DWM mirror covers it.
     dpi=getattr(c.windll.user32,'SetThreadDpiAwarenessContext',None)
     old=None
@@ -22,6 +156,7 @@ def panel_click(window,u,v,still_valid):
         if not still_valid():return False
         win32api.SetCursorPos(win32gui.ClientToScreen(window,(x,y)))
         win32gui.PostMessage(window,0x200,0,pos)
+        if hover:return True
         time.sleep(.022)
         if not still_valid() or win32gui.GetClientRect(window)!=(0,0,w,h):return False
         # One addressed pair. A global mouse event could land on another window.
@@ -33,150 +168,79 @@ def panel_click(window,u,v,still_valid):
         if old:dpi(c.c_void_p(old))
 
 
+def glass_sample(room,now):
+    if not room or not c.c_uint32.from_address(room+12).value:
+        return None
+    address=room+2832
+    seq,pid,tick,count,selected,mode=struct.unpack('<IIQIII',c.string_at(address,28))
+    if (seq&1 or seq!=c.c_uint32.from_address(address).value or
+            not pid or not 0<=now-tick<130 or not 0<count<=32 or mode>1):
+        return None
+    return pid,selected,mode
+
+
+def wake_pointer(window,pid,room):
+    # UE ignores cursor-over while the selector is in navigation mode. A single
+    # move inside a clear part of the game client switches it back to mouse input.
+    if not window or win32gui.GetForegroundWindow()!=window or win32process.GetWindowThreadProcessId(window)[1]!=pid:
+        return False
+    _,_,w,h=win32gui.GetClientRect(window)
+    if not (640<=w<=16384 and 360<=h<=16384):return False
+    table=room+256
+    seq,_,_,count=struct.unpack('<IIQI',c.string_at(table,20))
+    if seq&1 or count>44:return False
+    rects=[struct.unpack('<ffff',c.string_at(table+20+20*i,16)) for i in range(count)]
+    cursor=win32gui.GetCursorPos()
+    for u,v in ((.5,.50),(.51,.50),(.45,.56),(.55,.56)):
+        if any(l-.01<=u<=r+.01 and t-.01<=v<=b+.01 for l,t,r,b in rects):continue
+        x,y=int(w*u),int(h*v)
+        point=win32gui.ClientToScreen(window,(x,y))
+        if point==cursor:continue
+        if seq!=c.c_uint32.from_address(table).value or win32gui.GetForegroundWindow()!=window:return False
+        win32api.SetCursorPos(point)
+        win32gui.PostMessage(window,0x200,0,x|(y<<16))
+        return True
+    return False
+
+
+def glass_click(window,pid,valid):
+    # Keep the cursor still. The native deprojection supplies the controller ray.
+    if not window or win32gui.GetForegroundWindow()!=window:
+        return False
+    x,y=win32gui.ScreenToClient(window,win32gui.GetCursorPos())
+    _,_,width,height=win32gui.GetClientRect(window)
+    if not (0<=x<width<=16384 and 0<=y<height<=16384):
+        return False
+    if win32process.GetWindowThreadProcessId(window)[1]!=pid or not valid():
+        return False
+    pos=x | (y<<16)
+    win32gui.PostMessage(window,0x201,1,pos)
+    try:
+        time.sleep(.048)
+    finally:
+        win32gui.PostMessage(window,0x202,0,pos)
+    return True
+
+
 def make_assist(p):
     selected_event = win32event.CreateEvent(None, True, False, r"Local\PukeVRUniversalSelection")
     atexit.register(win32event.ResetEvent, selected_event)
     win32event.ResetEvent(selected_event)
-    next_check = 0
-    signalled = False
-    game = None
-    build = None
-    systems = []
-    pid = image = index = 0
-    hit = False
-    origin = None
-
-    def read(addr,n):
-        buf=c.create_string_buffer(n)
-        if c.windll.kernel32.ReadProcessMemory(int(game),c.c_void_p(addr),buf,n,None):
-            return buf.raw
-        return bytes(n)
-
-    def get(addr,n=8):
-        return int.from_bytes(read(addr,n),'little')
-
-    def single_glass():
-        # UE sparse array: the high water mark includes empty slots. The
-        # inline allocation bits distinguish a lone glass in slot 2 from
-        # a three-glass match with the same high water mark.
-        slots = get(sel+0x70,4)
-        if not 0 < slots <= 32 or get(sel+0x90,4) != slots or get(sel+0x88):
-            return False
-        mask = get(sel+0x78,4) & ((1 << slots)-1)
-        return (mask.bit_count() == 1 and
-                get(get(sel+0x68)+56*(mask.bit_length()-1)) == target)
-
-    def valid():
-        return (build and sel and target and get(sel)==image+build.selector and
-                get(sel+16)==get(image+build.selector_class) and get(sel+0xfa,1)==1 and
-                get(sel+0xc8)==target and get(target)==image+build.glass and
-                single_glass())
-
-    def active_glass():
-        if not build or not sel or get(sel)!=image+build.selector or get(sel+16)!=get(image+build.selector_class):
-            return ()
-        count=get(sel+0x70,4)
-        if not 0<count<=32 or get(sel+0x90,4)!=count or get(sel+0x88):
-            return ()
-        mask,items=get(sel+0x78,4),get(sel+0x68)
-        glasses=[get(items+56*i) for i in range(count) if mask & (1<<i)]
-        live=tuple(g for g in glasses if g and get(g)==image+build.glass)
-        # Keyboard navigation can suppress the mouse flag even during a turn.
-        if get(sel+0xfa,1)!=1 and not (get(sel+0xc8) in live and get(sel+0xb8) in live):
-            return ()
-        return live
-
-    def locate(any_glass=False):
-        nonlocal game,pid,image,sel,target,hwnd,build
-        hwnd=p._game_window()
-        if not hwnd:return False
-        current=win32process.GetWindowThreadProcessId(hwnd)[1]
-        if current!=pid:
-            game=win32api.OpenProcess(0x410,False,current)
-            image=win32process.EnumProcessModules(game)[0]
-            pid=current
-            systems.clear()
-            sel=target=0
-            build=BUILDS.get(get(image+get(image+60,4)+8,4))
-        if not build:return False
-        if systems and all(get(obj)==image+build.selector for obj in systems):
-            for obj in systems:
-                sel=obj
-                target=get(sel+0xc8)
-                if valid() or (any_glass and active_glass()):return True
-            return False
-        systems.clear()
-        table=image+build.objects
-        count=get(table+8,4)
-        if not 0<count<=524288:return False
-        chunks=get(table)
-        for first in range(0,count,65536):
-            entries=read(get(chunks+8*(first//65536)),24*min(65536,count-first))
-            # Ignore class defaults. Slots may be reused across map changes.
-            for candidate, in struct.iter_unpack('<8xQ8x',entries):
-                if candidate and get(candidate)==image+build.selector and not get(candidate+8,4)&0x10:
-                    systems.append(candidate)
-                    if get(candidate+0x70,4):break
-            if systems:break
-        for obj in systems:
-            sel=obj
-            target=get(sel+0xc8)
-            if valid() or (any_glass and active_glass()):return True
-        return False
-
-    previous=0
-    deadline=next_step=0
-    sel=target=hwnd=0
-    offsets=sorted(((x,y) for x in range(-4,5) for y in range(-3,4)),key=lambda xy:sum(t*t for t in xy))
-    def search(start,pose):
-        nonlocal deadline,next_step,hit,index,origin
-        now=time.monotonic()
-        if not pose or not valid():
-            deadline=0
-            return
-        yaw=p.head_yaw_deg(pose)
-        x,y,z,w=[p.f32(pose,16+4*i) for i in range(4)]
-        pitch=math.degrees(math.asin(max(-1,min(1,2*(w*x-y*z)))))
-        if yaw is None or abs(yaw)>45 or abs(pitch)>40:
-            deadline=0
-            return
-        if start:
-            if win32process.GetWindowThreadProcessId(hwnd)[1]!=pid:return
-            p._force_foreground(hwnd)
-            origin=win32gui.GetCursorPos()
-            deadline,next_step,index,hit=now+6,now,0,False
-            p.log('cup start yaw=%.1f pitch=%.1f'%(yaw,pitch))
-        if win32gui.GetForegroundWindow()!=hwnd:
-            deadline=0
-            return
-        selected=get(sel+0xb8)==target
-        if selected!=hit:
-            p.log('cup selected=%s step=%d pose=%.1f,%.1f cursor=%s'%(selected,index,yaw,pitch,win32gui.GetCursorPos()))
-            hit=selected
-            index=0
-        if selected or now<next_step:return
-        if index>=len(offsets):
-            win32api.SetCursorPos(origin)
-            deadline=0
-            p.log('cup no hit')
-            return
-        _,_,width,height=win32gui.GetClientRect(hwnd)
-        dx,dy=offsets[index]
-        px=width*(.5-.50*math.tan(math.radians(yaw))+.032*dx)
-        py=height*.5+width*(.50*math.tan(math.radians(pitch+7))+.035*dy)
-        if 2<px<width-2 and 2<py<height-2:
-            win32api.SetCursorPos(win32gui.ClientToScreen(hwnd,(int(px),int(py))))
-        index+=1
-        next_step=now+.065
-
     pressed = consumed = False
-    stick_until = feedback_at = 0
+    signalled = False
+    stick_until = 0
     tick=c.windll.kernel32.GetTickCount64
     tick.restype=c.c_ulonglong
     last_tap=last_click=0
-    def target_alive(room,ident,u,v,geometry):
+    wake_at=0
+    wake_pid=0
+    idle_since=0
+    navigation=False
+    last_hit=0
+    preview_id=preview_start=0
+    def target_alive(room,ident,u,v,geometry,side=None):
         # Check the current game-thread widget list, even when rendering lags.
-        if not ident or p.u32(room,8) or p.u32(room,0)!=7:return False
+        if not ident or p.u32(room,8) or p.u32(room,0)!=7 or dragging(room,tick()):return False
         if not (0<=u<1 and 0<=v<1):return False
         # The game may still list a button after its last rendered panel vanished.
         bus=room+64
@@ -191,12 +255,20 @@ def make_assist(p):
         for i in range(n):
             rect=table+20+20*i
             if p.u32(rect,16)!=ident:continue
-            return (p.f32(rect,0)<=u<p.f32(rect,8) and p.f32(rect,4)<=v<p.f32(rect,12)
-                    and seq==p.u32(table,0) and layout==p.u32(bus,0))
+            if isinstance(side,str):
+                data=hand_target(room,ident)
+                match=data and data[0]==side
+            elif side is not None:
+                match=p.u32(table,1128+4*side)==ident
+            else:
+                match=(p.f32(rect,0)<=u<p.f32(rect,8) and p.f32(rect,4)<=v<p.f32(rect,12)
+                       and ident not in (p.u32(table,1128),p.u32(table,1132)))
+            return match and seq==p.u32(table,0) and layout==p.u32(bus,0)
         return False
 
-    def panel_input(room,blocked,edge,ray_blocked):
-        nonlocal last_tap,last_click
+    def panel_input(room,blocked,edge,casting,stick_busy):
+        nonlocal last_tap,last_click,preview_id,preview_start
+        if p.u32(room,0)!=7 or blocked or casting or stick_busy:preview_id=0
         if p.u32(room,0)!=7:return False
         bus=room+64
         seq=p.u32(bus,56)
@@ -210,17 +282,35 @@ def make_assist(p):
             last_tap=seq
             direct=bool(ident and 0<=tick()-stamp<110)
         if not direct:
-            if not edge or blocked:return False
-            if tick()-last_click<200:return True
-            if ray_blocked:return False
+            if blocked:return False
+            if edge and tick()-last_click<200:return True
+            if casting:return False
             cursor=room+2776
             seq=p.u32(cursor,0)
             ident=p.u32(cursor,4)
             u,v=p.f32(cursor,8),p.f32(cursor,12)
             stamp=c.c_uint64.from_address(cursor+16).value
             geometry=p.u32(bus,96)
-            if seq&1 or seq!=p.u32(cursor,0):return True
-            if not ident:return False
+            if seq&1 or seq!=p.u32(cursor,0):return edge
+            if not ident:
+                preview_id=0
+                return False
+            if not edge:
+                if stick_busy or pressed or tick()-last_click<240 or not 0<=tick()-stamp<110:return False
+                if preview_id!=ident:
+                    preview_id,preview_start=ident,tick()
+                if preview_start and tick()-preview_start>=65:
+                    target=hand_target(room,ident)
+                    preview_start=0
+                    if target and target[0] in ('card','duel') and target[3]!=ident:
+                        win=p._game_window()
+                        def live():
+                            return (win and win32gui.GetForegroundWindow()==win and
+                                    win32process.GetWindowThreadProcessId(win)[1]==p.u32(room,2836) and
+                                    p.u32(cursor,4)==ident and target_alive(room,ident,u,v,geometry,target[0]))
+                        if live():panel_click(win,*target[2],live,hover=True)
+                return False
+            if stick_busy and not choice_bounds(room,ident):return False
             # Consume a stale pointed press so it cannot confirm a different
             # keyboard-focused choice on the same frame.
             if not 0<=tick()-stamp<110:return True
@@ -229,104 +319,135 @@ def make_assist(p):
             return True
         if blocked:return reject('cancelled')
         if tick()-last_click<240:return reject('duplicate')
-        if not target_alive(room,ident,u,v,geometry):return reject('layout changed')
+        choice=choice_bounds(room,ident)
+        target=hand_target(room,ident)
+        side=choice[0] if choice else target[0] if target else None
+        if target:
+            l,t,r,b=target[1]
+            if not (l-.08<=u<=r+.08 and t-.1<=v<=b+.1):return reject('hand target moved')
+        if choice:
+            l,t,r,b=choice[1]
+            # Check the original hit before navigation moves the focused hand.
+            if not (l-.025<=u<=r+.025 and t-.08<=v<=b+.08):return reject('choice moved')
+        if not target_alive(room,ident,u,v,geometry,side):return reject('layout changed')
         window=p._game_window()
-        if not window or window!=hwnd:return reject('game window changed')
+        if not window:return reject('game window changed')
+        pid=win32process.GetWindowThreadProcessId(window)[1]
+        if pid!=p.u32(room,2836):return reject('game owner changed')
         if win32gui.GetForegroundWindow()!=window:p._force_foreground(window)
         def valid_panel():
             return (win32gui.GetForegroundWindow()==window and
                     win32process.GetWindowThreadProcessId(window)[1]==pid and
-                    target_alive(room,ident,u,v,geometry))
+                    target_alive(room,ident,u,v,geometry,side))
+        if target:
+            sent=navigate_hand(p,window,room,ident,target,valid_panel)
+            last_click=tick()
+            p.log('%s %s id=%d sent=%s'%('touch' if direct else 'ray',side,ident,sent))
+            return True
+        if choice:
+            sent=navigate_choice(p,window,room,ident,side,valid_panel)
+            last_click=tick()
+            p.log('%s choice=%s id=%d space_sent=%s'%('touch' if direct else 'ray',
+                  'right' if side else 'left',ident,sent))
+            return True
         if not panel_click(window,u,v,valid_panel):return reject('focus or target lost')
         last_click=tick()
         p.log("%s button=%d %.3f %.3f"%("touch" if direct else "ray",ident,u,v))
         return True
 
-    check_at = 0
-    def route(direction,pose,cancel,confirm=False):
-        nonlocal previous,deadline,pressed,consumed,check_at
-        nonlocal next_check,signalled,stick_until,feedback_at
-        now=time.monotonic()
-        if direction:stick_until=now+.6
-        if now>=next_check or (cancel and signalled):
-            visible=False
-            if not cancel and not deadline:
-                try:
-                    visible=bool(locate(True))
-                except Exception as exc:
-                    p.log("selector "+repr(exc))
-                    visible=False
-            elif not cancel:
-                visible=signalled
-            next_check=now+(.10 if systems else 1.0)
-            if visible!=signalled:
-                (win32event.SetEvent if visible else win32event.ResetEvent)(selected_event)
-                signalled=visible
-                p.log('glass targets=%s'%visible)
+    def ray_fresh(room):
+        seq=p.u32(room,16)
+        stamp=c.c_uint64.from_address(room+24).value
+        ray=c.c_uint64.from_address(room+144).value
+        since=c.c_uint64.from_address(room+168).value
+        now=tick()
+        return (not seq&1 and p.u32(room,20) and 0<=now-stamp<120 and
+                0<=now-ray<120 and ray>since and seq==p.u32(room,16))
+
+    def route(direction,pose,cancel,confirm=False,trigger=False):
+        nonlocal pressed,consumed,signalled,stick_until,wake_at,wake_pid,last_hit,idle_since,navigation
+        room=pose+1024 if pose else 0
+        now=tick()
+        if direction or cancel:
+            stick_until=now+600
+            if room:c.c_uint32.from_address(room+60).value=now&0xffffffff
         edge=confirm and not pressed
         pressed=confirm
         if not confirm:consumed=False
+        if room and dragging(room,now):
+            if confirm:consumed=True
+            last_hit=0
+            c.c_uint32.from_address(room+56).value=0
+            return 0,False
+        sample=None if cancel else glass_sample(room,now)
+        visible=bool(sample)
+        if visible!=signalled:
+            (win32event.SetEvent if visible else win32event.ResetEvent)(selected_event)
+            signalled=visible
+            navigation=False
+            idle_since=0
+            p.log('glass targets=%s'%visible)
+        if direction and visible:navigation=True
+        if trigger and now>=stick_until:navigation=False
+        if room and (not sample or sample[2] or not p.u32(room,20) or now<stick_until):
+            last_hit=0
+            c.c_uint32.from_address(room+56).value=0
         try:
-            if check_at and time.monotonic()>=check_at:
-                check_at=0
-                p.log('cup after click active=%s selected=%s'%(bool(valid()),get(sel+0xb8)==target))
-            room=pose+1024 if pose else 0
-            if room and panel_input(room,cancel,edge,signalled or now<stick_until):
-                deadline=0
-                c.c_uint32.from_address(room+56).value=0
+            casting=bool(room and p.u32(room,20))
+            if room and panel_input(room,cancel,edge,casting,now<stick_until):
                 consumed=confirm
                 return 0,False
-            if room and signalled and not cancel and now>=stick_until:
-                seq=p.u32(room,16)
-                fresh=(not seq&1 and p.u32(room,12) and p.u32(room,20) and
-                       0<=tick()-c.c_uint64.from_address(room+24).value<=120 and seq==p.u32(room,16))
-                if fresh and edge and win32gui.GetForegroundWindow()!=hwnd:
-                    p._force_foreground(hwnd)
-                if fresh:
-                    deadline=0
-                    if edge or now>=feedback_at:
-                        glasses=active_glass()
-                        ray_stamp=c.c_uint64.from_address(room+144).value
-                        hover=0<=tick()-ray_stamp<120 and get(sel+0xb8) in glasses
-                        c.c_uint32.from_address(room+56).value=int(hover)
-                        feedback_at=now+.035
-                        if edge and glasses:
-                            consumed=True
-                            p.log('glass pointer hover=%s count=%d'%(hover,len(glasses)))
-                            if hover and win32gui.GetForegroundWindow()==hwnd and win32gui.WindowFromPoint(win32gui.GetCursorPos())==hwnd:
-                                win32api.mouse_event(2,0,0)
-                                try:time.sleep(.065)
-                                finally:win32api.mouse_event(4,0,0)
-                            elif not ray_stamp or tick()-ray_stamp>=120:consumed=False
-                    return direction,confirm and not consumed
-            if room:
+            if not sample or not casting or now<stick_until or navigation:
+                wake_pid=0
+                idle_since=0
+            elif sample[2]==1 or not ray_fresh(room) or (trigger and not sample[1]):
+                last_hit=0
                 c.c_uint32.from_address(room+56).value=0
-                if direction or cancel:c.c_uint32.from_address(room+60).value=tick()&0xffffffff
-            if cancel:deadline=0
-            if not direction:previous=0
-            start=direction and not previous and not cancel
-            if start:
-                previous=1 if locate() else -1
-                if previous<0:deadline=0
-                if previous==1:p.log('cup found slots=%d'%get(sel+0x70,4))
-            if edge and not cancel and locate():
-                deadline=0
-                if get(sel+0xb8)==target and win32gui.GetForegroundWindow()==hwnd and win32gui.WindowFromPoint(win32gui.GetCursorPos())==hwnd:
+                if not idle_since:idle_since=now
+                # BeginCursorOver drives the glass colour. Wake it during aim,
+                # before confirming. Never sweep the desktop on ordinary misses.
+                pose_age=now-c.c_uint64.from_address(room+24).value
+                waiting=trigger or now-idle_since>=65
+                if waiting and 0<=pose_age<120 and now-wake_at>(750 if wake_pid==sample[0] else 250):
+                    if wake_pointer(p._game_window(),sample[0],room):
+                        wake_at,wake_pid=now,sample[0]
+                        p.log('glass pointer requested during %s, waiting for a fresh native hit'%('pull' if trigger else 'aim'))
+                if trigger or sample[2]==0 or waiting:
+                    if edge:consumed=True
+                    return direction,False
+            else:
+                idle_since=0
+            # Gamepad focus is not a cursor hit. Direction input and Space
+            # remain native until the selector switches back to mouse mode.
+            if sample and now>=stick_until and sample[2]==0 and not navigation:
+                pid,selected,_=sample
+                since=c.c_uint64.from_address(room+168).value
+                def ready():
+                    return (ray_fresh(room) and c.c_uint64.from_address(room+168).value==since and
+                            c.c_uint64.from_address(room+144).value>wake_at and
+                            c.c_uint64.from_address(room+2840).value>max(wake_at,since))
+                hovered=bool(selected and ready())
+                c.c_uint32.from_address(room+56).value=int(hovered)
+                hit=selected if hovered else 0
+                if hit!=last_hit:
+                    p.log('glass target=%d hand=%d'%(hit,p.u32(room,164)))
+                    last_hit=hit
+                if edge and casting:
                     consumed=True
-                    p.log('cup manual click %s'%str(win32gui.GetCursorPos()))
-                    win32api.mouse_event(2,0,0)
-                    try:time.sleep(.065)
-                    finally:win32api.mouse_event(4,0,0)
-                    check_at=time.monotonic()+.45
-                else:p.log('cup confirm missed selected=%s foreground=%s'%(get(sel+0xb8)==target,win32gui.GetForegroundWindow()==hwnd))
-            elif edge and not cancel and build and sel and target and get(target)==image+build.glass:
-                deadline=0
-                p.log('cup normal confirm mask=%x default_selected=%s'%(get(sel+0x78,4),get(sel+0xb8)==target))
-            elif (start and previous==1) or time.monotonic()<deadline:
-                search(start,pose)
+                    def valid():
+                        return glass_sample(room,tick())==sample and ready()
+                    sent=hovered and glass_click(p._game_window(),pid,valid)
+                    if hovered and not sent and trigger and valid() and now-wake_at>250:
+                        wake_at,wake_pid=now,pid
+                        wake_pointer(p._game_window(),pid,room)
+                    p.log('glass ray target=%d delivered=%s'%(hit,sent))
+            elif edge and casting and not visible and not cancel:
+                # A queued press from before a scene change must not become Space.
+                consumed=True
+            if edge and trigger and visible and not casting and now>=stick_until:
+                consumed=True
         except Exception as exc:
-            deadline=0
-            previous=-1
-            p.log('cup stopped '+repr(exc))
-        return (0 if previous==1 else direction),confirm and not consumed
+            if edge:consumed=True
+            p.log('input cancelled '+repr(exc))
+        return direction,confirm and not consumed
     return route

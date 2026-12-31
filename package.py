@@ -33,9 +33,16 @@ for n in ['PukeVR.exe','PukeVRInput.exe']:
  files[n]=exe.read_bytes()
 if f'VERSION = "{version} Universal VR"'.encode() not in files['vr_boot.py']:
  raise ValueError('Launcher title differs from VERSION')
+for f in [*root.glob('source/*.inc'),*root.glob('source/*.bat'),*root.glob('test_*.py'),root/'version_info.txt',root/'build_apps.py',root/'package.py',root/'verify.py']:
+ files[f.relative_to(root).as_posix()]=f.read_bytes()
 files['requirements.txt']=b'pywin32==312\n'
 files['VERSION']=(version+'\n').encode()
-manifest={'version':version,'edition':'Universal VR','date':'2026-12-18','files':{n:{'size':len(b),'sha256':hashlib.sha256(b).hexdigest()} for n,b in files.items()}}
+art=root/'art' if (root/'art').is_dir() else root.parent/'art'
+if (art/'tailored_mesh.inc').exists() and (art/'tailored_mesh.inc').read_bytes()!=files['source/tailored_mesh.inc']:
+ raise ValueError("Blender export differs from the mesh used to build the presenter")
+for name in ('Tailcoat.blend','studio.py','tailor.py','Gloves.png','tailored.png','grip.png'):
+ files['art/'+name]=(art/name).read_bytes()
+manifest={'version':version,'edition':'ResourceVR','base':'0.6.5.8','files':{n:{'size':len(b),'sha256':hashlib.sha256(b).hexdigest()} for n,b in files.items()}}
 files['MANIFEST.json']=json.dumps(manifest,indent=2).encode()
 archive=release/(stage.name+'.zip')
 with zipfile.ZipFile(archive,'w',zipfile.ZIP_DEFLATED) as z:

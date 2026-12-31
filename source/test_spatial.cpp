@@ -9,6 +9,8 @@
 #include "spatial_ui.h"
 #define LogLine printf
 #include "white_gloves.h"
+#include "test_tailor.h"
+#include "test_cards.h"
 
 int main(int argc,char** argv){
     SetErrorMode(SEM_NOGPFAULTERRORBOX);
@@ -26,6 +28,7 @@ int main(int argc,char** argv){
     assert(!useTheatre(PlayerAnimation) && !useTheatre(Match) && !useTheatre(Normal));
     assert(useTheatre(Ending) && useTheatre(Opening) && useTheatre(Comic));
     assert(classifyWidget("WB_MainGame_C",13)==Match);
+    testCards();
     RoomBoard anchor={true,{0,0,0},{1,0,0},{0,1,0}};
     UiLayout ui={};
     // Measured button bounds on the 3840 x 2160 choice screen.
@@ -157,6 +160,99 @@ int main(int argc,char** argv){
     collectControl(widget,observed,25,3840,2160);
     assert(observed.count==1);
     puts("PASS visible and collapsed Slate controls");
+    {
+        BYTE pool[256]={},owner[512]={},container[512]={},slot[64]={},outer[64]={},cls[64]={};
+        BYTE* blocks[]={pool};
+        auto setName=[&](BYTE* o,DWORD id,const char* s){
+            *(DWORD*)(o+24)=id;
+            *(WORD*)(pool+2*id)=WORD(strlen(s)<<6);
+            memcpy(pool+2*id+2,s,strlen(s));
+        };
+        setName(cls,12,"WB_Choise_C");
+        memcpy(container,widget,512);memcpy(owner,widget,512);
+        *(BYTE**)(owner+16)=cls;
+        container[0xd9]=0;widget[0xd9]=0;screen[0x31]=0x11;
+        *(BYTE**)(widget+0x30)=slot;*(BYTE**)(slot+0x30)=widget;*(BYTE**)(slot+0x28)=container;
+        *(BYTE**)(container+0x30)=outer;*(BYTE**)(outer+0x30)=container;*(BYTE**)(outer+0x28)=owner;
+        // WB_Choise left hand is 525 by 770 with -20/100/50 padding.
+        for(int scale:{1,2}){
+            UiLayout choices={};
+            auto read=[&](unsigned id){
+                collectControl(widget,choices,id,1920.f*scale,1080.f*scale,WidgetRole::Button,blocks);
+            };
+            auto f=(float*)buttonSlate;
+            f[0x90/4]=495;f[0x94/4]=670;f[0xac/4]=f[0xb8/4]=float(scale);
+            f[0xbc/4]=0;f[0xc0/4]=550.f*scale;
+            setName(container,32,"HelpNav_Coin");read(41);
+            assert(!choices.count);
+            setName(container,32,"NavButtonLeft");
+            screen[0x31]=2;read(42);assert(!choices.count);
+            screen[0x31]=0x11;read(43);
+            assert(choices.count==1 && choices.choice[0]==43 && choices.hit(.115f,.73f)->id==43);
+            f[0x90/4]=437.23734f;f[0x94/4]=437.57794f;
+            f[0xbc/4]=1490.f*scale;f[0xc0/4]=640.54f*scale;
+            f[0xb0/4]=-.09f*scale;f[0xb4/4]=.09f*scale;
+            setName(container,48,"NavButtonRight");read(44);
+            assert(choices.count==2 && choices.choice[1]==44 && choices.hit(.907f,.804f)->id==44);
+            assert(!choices.hit(.5f,.78f) && !choices.hit(1491.f/1920,.60f));
+            choices.arrange();assert(choices.activeCount()==1 && choices.fullPage);
+            f[0xb0/4]=f[0xb4/4]=0;
+        }
+        BYTE parentSlate[512]={};memcpy(parentSlate,buttonSlate,sizeof(parentSlate));
+        *(BYTE**)(container+0xf8)=parentSlate;*(BYTE**)(owner+0xf8)=parentSlate;
+        setName(container,48,"Root_Hand_Right");setName(widget,72,"NavButtonRight");
+        buttonSlate[0x31]=0x11;
+        *(float*)(buttonSlate+0x11c)=0;
+        *(float*)(buttonSlate+0x90)=0;
+        auto f=(float*)parentSlate;
+        f[0x90/4]=505;f[0x94/4]=749;f[0xbc/4]=2790;f[0xc0/4]=1081;
+        UiLayout viaParent={};
+        auto wrapper=[&](){collectControl(widget,viaParent,49,3840,2160,WidgetRole::Choice,blocks);};
+        buttonSlate[0x31]=1;wrapper();assert(!viaParent.count);
+        buttonSlate[0x31]=0x11;parentSlate[0x31]=2;wrapper();assert(!viaParent.count);
+        parentSlate[0x31]=0x11;wrapper();
+        assert(viaParent.count==1 && viaParent.choice[1]==49 && viaParent.hit(.907f,.804f));
+        viaParent.add(0,.963f,.258f,1,45,0);assert(!viaParent.choice[0]);
+        viaParent.add(0,.593f,.258f,1,45,0);viaParent.arrange();
+        auto plane=viaParent.panels[3].plane(anchor,16.f/9);
+        auto pt=plane.center+plane.right*(-.77f)+plane.up*(-.46f);
+        Finger finger;
+        auto sample=[&](ULONGLONG time,float dz){
+            bool contact=false;float u,v;
+            bool tapped=finger.sample(anchor,16.f/9,pt+RoomPoint{0,0,dz},time,u,v,contact,viaParent.panels,&viaParent);
+            assert(contact && viaParent.hit(u,v)->id==45);
+            return finger.onButton(45,tapped,viaParent.panels);
+        };
+        assert(!sample(200,0) && !sample(235,0) && sample(265,0));
+        assert(!sample(300,0) && !sample(315,.034f) && !sample(335,0));
+        assert(!sample(360,.055f) && sample(380,.019f));
+        puts("PASS live transparent wrapper, disabled side, hidden hand, clipped entrance and stationary contact");
+        BYTE label[512]={},labelSlate[512]={},labelSlot[64]={},labelCls[64]={};
+        memcpy(label,widget,512);
+        *(BYTE**)(label+0xf8)=labelSlate;*(BYTE**)(label+0x30)=labelSlot;
+        *(BYTE**)(labelSlot+0x30)=label;*(BYTE**)(labelSlot+0x28)=widget;
+        setName(widget,72,"Root_Hand_text_Right");setName(label,90,"WidgetSwitcher_Text_Right");
+        setName(labelCls,110,"WidgetSwitcher");*(BYTE**)(label+16)=labelCls;
+        buttonSlate[0x31]=labelSlate[0x31]=1;
+        *(float*)(buttonSlate+0x11c)=1;
+        GameBuild fixture={};fixture.names=32;
+        BYTE fakeBase[128]={},chunk[24]={};BYTE* chunks[]={chunk};
+        *(BYTE***)fakeBase=chunks;*(int*)(fakeBase+8)=1;
+        *(BYTE**)(fakeBase+32)=pool;*(BYTE**)(chunk+8)=label;
+        UiLayout fallback={};
+        *(float*)(labelSlate+0x11c)=.7f;
+        scanScreens(fakeBase,fixture,&fallback,3840,2160);
+        assert(!fallback.count);
+        *(float*)(labelSlate+0x11c)=1;
+        screen[0x31]=2;scanScreens(fakeBase,fixture,&fallback,3840,2160);
+        assert(!fallback.count);
+        screen[0x31]=0x11;scanScreens(fakeBase,fixture,&fallback,3840,2160);
+        assert(fallback.count==1 && fallback.choice[1]==1 && fallback.hit(.907f,.804f));
+        puts("PASS scanScreens right label without nav, dimmed label and hidden viewport");
+        widget[0xd9]=0x20;*(BYTE**)(widget+0x30)=nullptr;
+        *(float*)(buttonSlate+0x11c)=1;
+        puts("PASS WB_Choise live parent chain, left/right, clipped tall area, rotation, hidden and unrelated controls at 1080p/2160p");
+    }
     // The visible turn counter spans y=360..548. It is not a button.
     screen[0x31]=0x11;buttonSlate[0x31]=0x11;
     *(float*)(buttonSlate+0xc0)=360;*(float*)(buttonSlate+0x94)=94;
@@ -220,11 +316,23 @@ int main(int argc,char** argv){
     assert(classifyWidget("WB_PlayerAnimation_C",20)==PlayerAnimation);
     assert(classifyWidget("WB_SharedDialogue_C",19)==Normal);
     assert(classifyWidget("WB_Choise_C",11)==Normal);
+    for(auto name:{"WB_TutorialDialog_C","WB_ItemGet_C","WB_SoulResult_C","WB_SoulTrickResult_C",
+                   "WB_Setting_C","WB_Setting_Confirm_C","WB_GameOver_C","WB_MainGame_FamTrickHelpDialog_C"}){
+        assert(pageWidget(name,(unsigned)strlen(name)));
+    }
+    assert(!pageWidget("WB_MainGame_C",13));
+    UiLayout modal={};modal.grouped=true;
+    assert(screenForControls(Normal,modal,true)==Normal);
+    modal.add(.1f,.1f,.2f,.2f,33);
+    assert(screenForControls(Normal,modal,true)==Match);
+    assert(screenForControls(Normal,modal,false)==Normal);
+    assert(screenForControls(Comic,modal,true)==Comic);
+    puts("PASS exploration dialogs and theater priority");
     // Model the shipping UObject chunk and the weak Slate references.
-    BYTE* base=(BYTE*)VirtualAlloc(nullptr,0x8920000,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+    BYTE* base=(BYTE*)VirtualAlloc(nullptr,0x8b00000,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
     assert(base);
     for(const auto& build:gameBuilds){
-    BYTE entry[64]={},obj[512]={},cls[64]={},slate[64]={},refs[16]={},chunk[24]={};
+    BYTE entry[64]={},obj[512]={},cls[64]={},slate[512]={},refs[16]={},chunk[24]={};
     BYTE* chunks[]={chunk};
     *(BYTE***)(base+build.objects)=chunks; *(int*)(base+build.objects+8)=1;
     *(BYTE**)(chunk+8)=obj; *(BYTE**)(obj+16)=cls; *(BYTE**)(base+build.names)=entry;
@@ -237,9 +345,36 @@ int main(int argc,char** argv){
     slate[0x31]=0x11;*(int*)(refs+8)=0;assert(scanScreens(base,build)==Normal);
     *(int*)(refs+8)=1;
     *(unsigned short*)entry=13<<6;memcpy(entry+2,"WB_MainGame_C",13);
+    assert(scanScreens(base,build)==Normal);
+    *(float*)(slate+0x11c)=1;
     assert(scanScreens(base,build)==Match);
+    BYTE hidden[512]={};hidden[0x31]=2;*(float*)(hidden+0x11c)=1;
+    *(BYTE**)(obj+0xf8)=hidden;*(BYTE**)(obj+0x100)=refs;
+    assert(scanScreens(base,build)==Normal);
     *(unsigned short*)entry=20<<6;memcpy(entry+2,"WB_PlayerAnimation_C",20);
     assert(!useTheatre(scanScreens(base,build)));
+    BYTE slots[3*56]={},glass[32]={};
+    *(BYTE**)obj=base+build.selector;
+    *(BYTE**)(base+build.selectorClass)=cls;
+    *(BYTE**)(obj+0x68)=slots;
+    *(int*)(obj+0x70)=*(int*)(obj+0x90)=3;
+    *(DWORD*)(obj+0x78)=4;
+    *(BYTE**)(slots+2*56)=glass;
+    *(BYTE**)glass=base+build.glass;
+    *(DWORD*)(glass+12)=70;
+    *(BYTE**)(obj+0xb8)=glass;
+    obj[0xfa]=1;
+    int idx=-1;
+    scanScreens(base,build,nullptr,0,0,&idx);
+    assert(idx==0);
+    auto sample=sampleSelector(base,build,idx);
+    assert(sample.count==1 && sample.mode==0 && sample.selected==71);
+    obj[0xd0]=1;assert(sampleSelector(base,build,idx).mode==1);
+    obj[0xfa]=0;assert(!sampleSelector(base,build,idx).count);
+    obj[0xfa]=1;obj[0x78]=3;assert(!sampleSelector(base,build,idx).count);
+    obj[0x78]=4;obj[8]=16;assert(!sampleSelector(base,build,idx).count);
+    obj[8]=0;*(BYTE**)obj=nullptr;assert(!sampleSelector(base,build,idx).count);
+    printf("PASS native glass slot, focus modes and disabled/reused selector build %u\n",build.steam);
     *(BYTE***)(base+build.objects)=nullptr;
     *(BYTE**)(base+build.names)=nullptr;
     }
@@ -290,7 +425,7 @@ int main(int argc,char** argv){
         gloves.cornerMarks(ui,anchor,16.f/9,testHit,{},identity);
         gloves.beam({.06f,.04f,-.34f},testHit.point);
     }
-    assert(gloves.count<448);
+    assert(gloves.suit.tracked==3 && gloves.count<96);
     gloves.draw(device,ctx,target,800,480,fov,eye);
     assert(gloves.depth);
     td.BindFlags=0;td.Usage=D3D11_USAGE_STAGING;td.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
@@ -299,16 +434,39 @@ int main(int argc,char** argv){
     D3D11_MAPPED_SUBRESOURCE map;
     assert(SUCCEEDED(ctx->Map(cpu,0,D3D11_MAP_READ,0,&map)));
     FILE* file=fopen(live?"tracked.ppm":preview?"dress.ppm":"hands.ppm","wb");assert(file);fprintf(file,"P6\n800 480\n255\n");
-    int pixels[2]={},green=0;
+    int pixels[2]={},pink=0;
     for(int y=0;y<480;y++)for(int x=0;x<800;x++){
         BYTE* pixel=(BYTE*)map.pData+y*map.RowPitch+4*x;
         if(pixel[0]>100)pixels[x/400]++;
-        if(pixel[1]>245 && pixel[0]<100)green++;
+        if(pixel[0]==255 && pixel[1]==0 && pixel[2]==90)pink++;
         fwrite(pixel,1,3,file);
     }
     fclose(file);
-    assert(pixels[0]>1000 && pixels[1]>1000 && (preview||green>10));
-    ctx->Unmap(cpu,0);cpu->Release();target->Release();tex->Release();gloves.release();
+    assert(pixels[0]>1000 && pixels[1]>1000 && (preview||pink>10));
+    ctx->Unmap(cpu,0);
+    if(!preview){
+        float identity[]={0,0,0,1};
+        MoveBar bar={{0,0,-.50f},{1,0,0},{0,1,0},{0,0,1}};
+        gloves.begin();gloves.handle(bar,{},identity,false,false);
+        gloves.beam({0,.05f,-.25f},{.07f,.05f,-.54f},true,true);
+        ctx->ClearRenderTargetView(target,color);
+        gloves.draw(device,ctx,target,800,480,fov,eye);
+        ctx->CopyResource(cpu,tex);
+        assert(SUCCEEDED(ctx->Map(cpu,0,D3D11_MAP_READ,0,&map)));
+        int white=0,edge=0,rose=0,glint=0;
+        for(int y=0;y<480;y++)for(int x=0;x<800;x++){
+            BYTE* pixel=(BYTE*)map.pData+y*map.RowPitch+4*x;
+            if(pixel[0]>245 && pixel[1]>245 && pixel[2]>245)white++;
+            if(pixel[0]==35 && pixel[1]==31 && pixel[2]==32)edge++;
+            if(pixel[0]==255 && !pixel[1] && pixel[2]==90)rose++;
+            if(pixel[0]==255 && pixel[1]==245 && pixel[2]==247)glint++;
+        }
+        ctx->Unmap(cpu,0);
+        printf("drag white=%d ink=%d glass pink=%d glint=%d focus pink=%d\n",white,edge,rose,glint,pink);
+        assert(white>600 && edge>200 && rose>30 && glint>10);
+    }
+    cpu->Release();target->Release();tex->Release();gloves.release();
+    testTailor(device,ctx);
     ctx->Release();device->Release();
     puts("PASS D3D11 WARP rendered both gloves and highlighted pointer");
 }
