@@ -1,0 +1,278 @@
+{
+  "files": {
+    "PukeVR_Fam_084_P.pak": "2b2fad9e6b9e2e7e4792e7ac822aa243dcbb12416125d9a5bec24f5d4e96b5f5",
+    "PukeVR_Fam_084_P.ucas": "d5e4e14a72a49703a4bece1f8ab65e0aa922b41200f22752dd5c2cf6f4d141ce",
+    "PukeVR_Fam_084_P.utoc": "76eb08d2b8a51eab974a79dbcf61048910f20f3aa6f7e3689b2f1bf99b96f8f7"
+  },
+  "game_utoc_sha256": "6a4290fe24af158daa1630ae76bb4a34b855ae01df088b4e911c7aec40ba89e0",
+  "movies": {
+    "Fam/T_FAM_RESULT_A_TYPEB_02.mp4": {
+      "frames": 13,
+      "sha256": "3ecf2a3f719290fd3a72527e2eb9f64d62fbd8202ced6d0f1445c7e0066efa71",
+      "takes": [
+        11
+      ]
+    },
+    "Fam/T_FAM_RESULT_A_TYPEA_02.mp4": {
+      "frames": 13,
+      "sha256": "7818365efa253a15a9d226776353b9280760d0baeeafe4416e8760a86c534f04",
+      "takes": [
+        12
+      ]
+    },
+    "Fam/STANDBY_A_TYPEA_20261014/T_FAM_STANDBY_A_TYPEA_01/T_FAM_STANDBY_A_TYPEA_01.mp4": {
+      "frames": 48,
+      "sha256": "8cc57f08a2c59151ae8b1ea3305a44abde2a8d31f883b0e9aca193546693d573",
+      "takes": [
+        13
+      ]
+    },
+    "Fam/STANDBY_A_TYPEA_20261014/T_FAM_STANDBY_A_TYPEA_02/T_FAM_STANDBY_A_TYPEA_02.mp4": {
+      "frames": 48,
+      "sha256": "7b51c53e98a4bd3f24fad499335e5e4198279382d8411a91e447a62f507d5fcd",
+      "takes": [
+        13
+      ]
+    },
+    "Fam/STANDBY_A_TYPEA_20261014/T_FAM_STANDBY_A_TYPEA_03/T_FAM_STANDBY_A_TYPEA_03.mp4": {
+      "frames": 48,
+      "sha256": "ad0ff6c0404c10df3b33929bf316ec97df0209d0d7588d2104ebe73cd8762cc3",
+      "takes": [
+        13
+      ]
+    },
+    "Fam/STANDBY_A_TYPEA_20261014/T_FAM_STANDBY_A_TYPEA_04/T_FAM_STANDBY_A_TYPEA_04.mp4": {
+      "frames": 48,
+      "sha256": "95411c96992a0e11b5ea0e1fc05449047e6555f07ebff7c18a60e63dab66580d",
+      "takes": [
+        13
+      ]
+    },
+    "Fam/STANDBY_A_TYPEA_20261014/T_FAM_STANDBY_A_TYPEA_05/T_FAM_STANDBY_A_TYPEA_05.mp4": {
+      "frames": 48,
+      "sha256": "61eb41dafe4d45fd37a338cc29eabdce0c15d35e2c9fcce315081c5610e26af5",
+      "takes": [
+        13
+      ]
+    },
+    "Fam/STANDBY_A_TYPEA_20261014/T_FAM_STANDBY_A_TYPEA_06/T_FAM_STANDBY_A_TYPEA_06.mp4": {
+      "frames": 48,
+      "sha256": "d0d3d0b7c760a680d2894d5e8a0c239e7a687399c9f9b4583b502b534c6a9502",
+      "takes": [
+        13
+      ]
+    },
+    "Fam/STANDBY_A_TYPEA_20261014/T_FAM_STANDBY_A_TYPEA_07/T_FAM_STANDBY_A_TYPEA_07.mp4": {
+      "frames": 48,
+      "sha256": "757d19ddf112dc1055857525dd198be7ec0adf0a62b1c27ba8b5f4c01765e734",
+      "takes": [
+        13
+      ]
+    },
+    "Fam/STANDBY_A_TYPEA_20261014/T_FAM_STANDBY_A_TYPEA_08/T_FAM_STANDBY_A_TYPEA_08.mp4": {
+      "frames": 48,
+      "sha256": "fdbb58eccbc588c80c561cd8b35b4095a123d85d68ecbdf9bfe6daf860735c5d",
+      "takes": [
+        13
+      ]
+    },
+    "Fam/STANDBY_A_TYPEA_20261014/T_FAM_STANDBY_A_TYPEA_09/T_FAM_STANDBY_A_TYPEA_09.mp4": {
+      "frames": 48,
+      "sha256": "f94294270af4cce03f730b0663152fa72586f46a9dcc0d10297db439dd227176",
+      "takes": [
+        13
+      ]
+    },
+    "Fam/STANDBY_A_TYPEA_20261014/T_FAM_STANDBY_A_TYPEA_10/T_FAM_STANDBY_A_TYPEA_10.mp4": {
+      "frames": 48,
+      "sha256": "b372dfd016858462c8a5d7ea83e506892f344c713d0814687f4eae757ab65a23",
+      "takes": [
+        13
+      ]
+    },
+    "Fam/STANDBY_A_TYPEA_20261014/T_FAM_STANDBY_A_TYPEA_11/T_FAM_STANDBY_A_TYPEA_11.mp4": {
+      "frames": 48,
+      "sha256": "1e68898cc9e99ceb0ecb7330e173c10cb45995d938463580bc8965ee6add8d74",
+      "takes": [
+        13
+      ]
+    },
+    "Fam/STANDBY_A_TYPEA_20261014/T_FAM_STANDBY_A_TYPEA_12/T_FAM_STANDBY_A_TYPEA_12.mp4": {
+      "frames": 48,
+      "sha256": "23a35c06fd30ac0b10fd2a850879dae41d472c07718bee97e50d596d6cf03f31",
+      "takes": [
+        13
+      ]
+    },
+    "Fam/STANDBY_A_TYPEA_20261014/T_FAM_STANDBY_A_TYPEA_13/T_FAM_STANDBY_A_TYPEA_13.mp4": {
+      "frames": 48,
+      "sha256": "ab2768f0e6f6857b08a93e258498a084d7cb99d3a310dd528949845999c00b2a",
+      "takes": [
+        13
+      ]
+    },
+    "Fam/STANDBY_A_TYPEA_20261014/T_FAM_STANDBY_A_TYPEA_14/T_FAM_STANDBY_A_TYPEA_14.mp4": {
+      "frames": 48,
+      "sha256": "c1ca402f077c57be4254b50beb49cc16e52d0bdcb2de2de6e80c3c80172b53e7",
+      "takes": [
+        13
+      ]
+    },
+    "Fam/STANDBY_A_TYPEA_20261014/T_FAM_STANDBY_A_TYPEA_15/T_FAM_STANDBY_A_TYPEA_15.mp4": {
+      "frames": 48,
+      "sha256": "3aac9884f0e1a6f458a9dd461c9db0337809e47d03e054c22a6cc9b47d4c40f9",
+      "takes": [
+        13
+      ]
+    },
+    "Fam/STANDBY_A_TYPEA_20261014/T_FAM_STANDBY_A_TYPEA_CLOSED/T_FAM_STANDBY_A_TYPEA_CLOSE.mp4": {
+      "frames": 2,
+      "sha256": "86a8a99393a930c354414cb4b9a230c2fb1ca17d951f91cadd110ed99c351e32",
+      "takes": [
+        13
+      ]
+    },
+    "Fam/STANDBY_A_TYPEA_20261014/T_FAM_STANDBY_A_TYPEA_MABATAKI/T_FAM_STANDBY_A_TYPEA_MABATAKI.mp4": {
+      "frames": 48,
+      "sha256": "d0bbda283da9dadd0577490c694b4d86dca3c937ad07c8910d8607b96dc84f12",
+      "takes": [
+        13
+      ]
+    },
+    "Fam/T_FAM_SUGGEST_A_TYPEB.mp4": {
+      "frames": 14,
+      "sha256": "81816378fd0604af68adaa0826d171f978e0cb6ab8f11559bb906cc887e9835c",
+      "takes": [
+        14
+      ]
+    },
+    "Fam/T_FAM_YES_A_TYPEB.mp4": {
+      "frames": 8,
+      "sha256": "416bb8002d405c974b320ed1d2c8c3c7d9711819419aaa6fd187e64b23d30a6f",
+      "takes": [
+        14
+      ]
+    },
+    "Fam/T_FAM_WIN_A_TYPEB.mp4": {
+      "frames": 12,
+      "sha256": "7714a22c7b5d249e239910e834a96dd0252e03c9b256edb8212b3545ef8f641c",
+      "takes": [
+        14
+      ]
+    },
+    "Fam/T_FAM_SHUFFLE_A_TYPEB.mp4": {
+      "frames": 23,
+      "sha256": "3c080ea66bc86bd0275bac4dc8ebd49800eb2c5be4c912e558b243c1e96a2367",
+      "takes": [
+        14
+      ]
+    },
+    "Fam/T_FAM_RESULT_A_TYPEC.mp4": {
+      "frames": 23,
+      "sha256": "3b79b03daf3287e2b47ae1eabbf40924df1874fdf794dc4ba773aae5a3e72934",
+      "takes": [
+        15
+      ]
+    },
+    "Fam/T_FAM_STANDBY_A_TYPEB.mp4": {
+      "frames": 24,
+      "sha256": "633c58c68569488414ffe0946a5291db18d996590a4f9087c6e7da13753fe936",
+      "takes": [
+        16
+      ]
+    },
+    "Fam/T_FAM_STANDBY_A_TYPEB_02.mp4": {
+      "frames": 12,
+      "sha256": "1b66fff0a303bb0d81293e3a16ea30b58875fb34238c2405566ec3699f884766",
+      "takes": [
+        16
+      ]
+    },
+    "Fam/T_FAM_CHEERS_A_TYPEB.mp4": {
+      "frames": 31,
+      "sha256": "824ead137adab7bde9580b8ee4b6a585536c0bbc789b803cb726d023a0920c83",
+      "takes": [
+        17
+      ]
+    },
+    "Fam/T_FAM_SUGGEST_A_TYPEA.mp4": {
+      "frames": 14,
+      "sha256": "0e438e44cbdc6f9eed9d368abc24ef70fdf98383026adc77f4a65ee900355360",
+      "takes": [
+        18
+      ]
+    },
+    "Fam/T_FAM_YES_A_TYPEA.mp4": {
+      "frames": 8,
+      "sha256": "88170550e5722c202b39172bee9b18eea1c450a048afd809c008ce5f347f5868",
+      "takes": [
+        18
+      ]
+    },
+    "Fam/T_FAM_SUGGEST_A_TYPEC.mp4": {
+      "frames": 14,
+      "sha256": "73c7e5d06274f2f8922b74eb324f38dc4109413d2cd3efbb79289429c16603e0",
+      "takes": [
+        18
+      ]
+    },
+    "Fam/T_FAM_YES_A_TYPEC.mp4": {
+      "frames": 8,
+      "sha256": "8dc2305b6a62a6e99657c5e944502f52866e611cc26394fb2caf97fd755f39d6",
+      "takes": [
+        18
+      ]
+    },
+    "Fam/T_FAM_BOW_A.mp4": {
+      "frames": 34,
+      "sha256": "44dc2d3ede9aa977453333d168be6100adb60fe42b56d3bb5fff1348ce518b24",
+      "takes": [
+        1
+      ]
+    },
+    "Fam/T_FAM_CHEERS_A_TYPEA_Still.mp4": {
+      "frames": 6,
+      "sha256": "f8ee971a6ac97760a1108392b8bc0a71133fee6bd8855d133ab65efb19377d52",
+      "takes": [
+        19
+      ]
+    },
+    "Fam/T_FAM_CHEERS_A_TYPEA.mp4": {
+      "frames": 24,
+      "sha256": "baf420ee8f97b044c7e0e5de3a05237e59bb1276da609182c878108f992b50b0",
+      "takes": [
+        19
+      ]
+    },
+    "Fam/T_FAM_DRINK_A_TYPEA_01.mp4": {
+      "frames": 79,
+      "sha256": "b932acedb4f2b11a79e2fb73b1d67cdb83ccf3658e491509beee4ccf668f39cf",
+      "takes": [
+        19
+      ]
+    },
+    "Fam/T_FAM_DRINK_A_TYPEA_02.mp4": {
+      "frames": 86,
+      "sha256": "790466eee873ca2fbd6e11bbf0181438ae5ef38234d63036a5ee710e586a8e04",
+      "takes": [
+        19
+      ]
+    },
+    "Fam/T_FAM_DRINK_B_TYPEA_01.mp4": {
+      "frames": 63,
+      "sha256": "e9bab7b66e7d574b9e179882c9082652fef446469874335793d5c30d027138fa",
+      "takes": [
+        19,
+        20
+      ]
+    },
+    "Fam/T_FAM_DRINK_B_TYPEA_02.mp4": {
+      "frames": 70,
+      "sha256": "983b5a93f39c5c5f3bf08b99956296e8ad7bbcc25390230adb944021f3a8b129",
+      "takes": [
+        19,
+        20
+      ]
+    }
+  }
+}

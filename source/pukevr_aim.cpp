@@ -752,7 +752,12 @@ static DWORD WINAPI aim_thread(LPVOID)
         pvr_mode_read(g_headView, &shape);
         pvr_world_read(g_headView, &moved, nullptr);
         g_gameplay = shape || moved;
-        const bool pointerEnabled = !g_buttonsOnly && !g_gameplay && !hudDup;
+        // The world inspection ray owns the pointer while RayInspect is active.
+        // Keep the legacy gaze/click path out of the same frame even if a mode
+        // transition briefly reports a tall, non-gameplay shape.
+        const bool inspecting = g_headView &&
+            spatialControl(g_headView)->supported == RayInspect;
+        const bool pointerEnabled = !g_buttonsOnly && !g_gameplay && !hudDup && !inspecting;
         PvrPumpKeys();
         const double gain = file_double(F_AIM_GAIN, 1.0);
 

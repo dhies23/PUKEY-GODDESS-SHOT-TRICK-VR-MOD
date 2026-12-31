@@ -1,0 +1,6 @@
+numpy==2.3.5
+Pillow==13.0.0
+cityhash==0.4.11
+ispc_texcomp==1.0.1
+moderngl==5.13.0
+glcontext==3.3.0

@@ -71,7 +71,12 @@
 
 #include "pukevr_head.h"   // head-tracking contract shared with the OpenXR producer
 #include "spatial_ui.h"
+#include "vr_comfort.h"
+#include "fam_touch.h"
+#include "near_targets.h"
 #include "cinema_widgets.h"
+#include "card_identity.h"
+#include "table_bus.h"
 #include "pvr_applied.h"   // "the pose this frame was rendered with", for reprojection
 #include "uipipe_head.h"   // shared mode coordination (PvrPipeMode)
 
@@ -246,8 +251,13 @@ static const char* const SLOT_NAME[VT_COUNT] =
 
 static volatile LONG g_calls[VT_COUNT];
 static volatile LONG g_frames = 0;
-static volatile LONG g_film=0, g_movieSignal=0;
+static volatile LONG g_film=0, g_movieSignal=0, g_skill=0;
+static std::atomic<uintptr_t> g_frameTexture{0};
+static SRWLOCK g_choiceLock=SRWLOCK_INIT;
+static ChoiceInk g_choiceInk={};
+static std::atomic<ULONGLONG> g_drinkUntil{0};
 static bool g_knownCinema=false,g_cupSupport=false;
+static CursorOwner g_cursorOwner={},g_viewOwner={};
 static volatile LONG g_stereoOn = 0;
 static volatile LONG g_hudDup = 0;
 static void* g_base = NULL;
@@ -371,6 +381,7 @@ static float           g_apQ[4] = { 0.0f, 0.0f, 0.0f, 1.0f };  // last q handed 
 // position becomes the origin and only the movement since then is composed.  That is a
 // recentre, and it is what makes head_pos behave like leaning rather than teleporting.
 static int             g_headPosOriginValid = 0;
+static __declspec(thread) VrComfort g_exploreTrim={};
 static float           g_headPosOrigin[3]   = { 0.0f, 0.0f, 0.0f };
 static double          g_lastPosDelta[3]    = { 0.0, 0.0, 0.0 };
 
@@ -737,6 +748,12 @@ static FVec2d* vt_text_safe_region(const void*, FVec2d* out)
     return out;
 }
 
+// Record one centre-eye frame on the Draw thread after all tracking offsets.
+static __declspec(thread) unsigned g_drawDepth = 0;
+struct FamCamera { FVec3 pos; FRot rot; double units; bool valid; };
+static __declspec(thread) FamCamera g_famCamera={};
+static FVec3 toGame(RoomPoint point,FRot rot);
+#include "match_camera.h"
 // 11  CalculateStereoViewOffset(int32, FRotator&, const float WorldToMeters, FVector&)
 static void vt_calc_offset(void*, int viewIndex, FRot* rot, float worldToMeters, FVec3* loc)
 {
@@ -794,6 +811,29 @@ static void vt_calc_offset(void*, int viewIndex, FRot* rot, float worldToMeters,
             g_ipdMeters = ipd;
     }
 
+    // A dropped tracking sample must not jump back to the flat game's
+    // animated camera. Keep the last transform for both eyes without
+    // publishing stale tracking, pointer or near-target data.
+    if(g_drawDepth==1 && g_seat.active && g_seat.anchored && rot && (viewIndex==0 || viewIndex==1)){
+        const auto cam=g_seat.camera(w2m);
+        *rot=cam.rot;
+        // Apply the physical head-to-eye vector in the final tracked basis,
+        // including roll. Keep the centre separate for picking and near touch.
+        const float* eye=g_eye[viewIndex];
+        RoomPoint shift={float(latUnits/w2m),ipdSrc?eye[1]:0.f,ipdSrc?eye[2]:0.f};
+        auto v=toGame(shift,cam.rot);
+        *loc={cam.pos.X+w2m*v.X,cam.pos.Y+w2m*v.Y,cam.pos.Z+w2m*v.Z};
+        if(viewIndex==0 && g_seat.tracked){
+            g_seat.rendered=g_famCamera=cam;
+            auto& pose=g_seat.pose;
+            pvr_ap_publish(g_ap,1u,g_seat.tick,pose.q,pose.p,1u);
+            InterlockedIncrement(&g_apPublishes);
+            InterlockedIncrement(&g_headApplied);
+        }
+        g_offAfterX=loc->X;g_offAfterY=loc->Y;g_offAfterZ=loc->Z;
+        g_lastOffsetView=viewIndex;
+        return;
+    }
     loc->X += latUnits * rx;
     loc->Y += latUnits * ry;
     // Z untouched
@@ -805,7 +845,13 @@ static void vt_calc_offset(void*, int viewIndex, FRot* rot, float worldToMeters,
 
     // head tracking: compose the head orientation onto the engine's rotation (and,
     // only behind B:\vr demon\head_pos, the head position onto ViewLocation)
+    const LONG priorApplied=g_headApplied;
     head_apply(rot, loc, w2m);
+    if(g_drawDepth==1 && (viewIndex==0 || viewIndex==1) && g_headApplied!=priorApplied)
+        loc->Z+=g_exploreTrim.explorationZ(w2m);
+    if(g_drawDepth && rot && viewIndex==0 && g_headApplied!=priorApplied){
+        g_famCamera={{loc->X-latUnits*rx,loc->Y-latUnits*ry,loc->Z},*rot,w2m,true};
+    }
 
     // NOTE: there is deliberately NO automatic "we are now in the 3D world" signal here.
     // The camera in this game moves inside the main menu too (the tavern backdrop is real
@@ -1067,19 +1113,27 @@ static BYTE* g_drawAddr = NULL;
 static int g_hookInstalled = 0;
 static int g_installedStereo = 0;
 static void** g_gengineSlot = NULL;
-static __declspec(thread) unsigned g_drawDepth = 0;
 typedef void (*PFN_PlayerView)(void*, FVec3*, FRot*);
 static PFN_PlayerView g_origPlayerView = NULL;
 
 static void detour_PlayerView(void* self, FVec3* loc, FRot* rot)
 {
     g_origPlayerView(self, loc, rot);
+    if(self && g_drawDepth && g_knownCinema && g_base && g_build && g_seat.active)
+        g_viewOwner.observe((BYTE*)g_base,*g_build,(BYTE*)self);
     if (g_knownCinema && self)
         g_movieSignal = (((const BYTE*)self)[0x4b8] & 2) != 0;
     if (g_film) return;
     uint32_t mode = 0;
     if (g_drawDepth || !g_stereoOn || !rot || !g_headView ||
         !pvr_mode_read(g_headView, &mode) || mode == 0) return;
+    if(g_seat.active){
+        if(g_seat.fresh(GetTickCount64(),spatialControl((void*)g_headView)->center)){
+            if(loc)*loc=g_seat.rendered.pos;
+            *rot=g_seat.rendered.rot;
+        }
+        return;
+    }
     PvrHeadFrame frame;
     PvrUeRotator head;
     if (!pvr_head_read(g_headView, &frame) || !frame.valid) return;
@@ -1087,6 +1141,7 @@ static void detour_PlayerView(void* self, FVec3* loc, FRot* rot)
     if (!(age >= -0.25 && age <= PVR_HEAD_STALE_S) ||
         !pvr_quat_to_ue_rotator(frame.q, &head)) return;
     pvr_rotator_clamp_pitch(&head, 89.0);
+    if(loc)loc->Z+=g_exploreTrim.explorationZ(g_famCamera.valid?g_famCamera.units:100.);
     const double pitch = rot->Pitch + head.pitch + g_turnPitch;
     const double yaw = rot->Yaw + head.yaw + g_turnYaw;
     const double roll = rot->Roll + head.roll;
@@ -1251,6 +1306,132 @@ static void publish_world_state(void)
 #endif
 }
 
+static void famUpdate(SpatialControl* room,bool enabled){
+    static FamFlags flags;
+    static FamTouch touch;
+    static bool checked=false;
+    const auto now=GetTickCount64();
+    if(enabled && !checked){
+        checked=true;
+        logf("[fam] exploration pack=%d view=%d",flags.init(),g_famCamera.valid);
+    }
+    auto mailbox=room?famMailbox(room):nullptr;
+    FamHands hands={};
+    const auto& cam=g_famCamera;
+    const auto& p=cam.pos;
+    RoomPoint head={float(p.X),float(p.Y),float(p.Z)};
+    auto world=[&](RoomPoint v){
+        auto d=toGame(v,cam.rot);
+        return head+RoomPoint{float(d.X),float(d.Y),float(d.Z)}*float(cam.units);
+    };
+    enabled=enabled && flags.ready && mailbox && cam.valid && mailbox->read(hands,now);
+    unsigned desired=touch.update(enabled,head,hands,world,now);
+    unsigned active=flags.set(desired);
+    if(flags.error){
+        logf("[fam] marker unavailable error=%lu",flags.error);
+        flags.error=0;
+    }
+    const LONG feedback=LONG(touch.feedback(active));
+    static unsigned lastGesture=0;
+    if(mailbox && (lastGesture!=active || feedback!=mailbox->feedback)){
+        lastGesture=active;
+        InterlockedExchange(&mailbox->feedback,feedback);
+        logf("[fam] gesture=%u feedback=%ld tracked=%u",active,feedback,hands.tracked);
+    }
+}
+
+// The project's UE4SS.log (UStruct, FField, FProperty) supplies the reflection
+// layout. Resolve the game-specific component fields by name on live classes.
+// Never save a component pointer or assume a fixed actor/transform offset.
+static int targetProperty(BYTE** names,BYTE* cls,const char* name,int width){
+    const int size=*(int*)(cls+0x58);
+    if(size<width || size>65536)return -1;
+    auto field=*(BYTE**)(cls+0x50);
+    for(unsigned i=0;field && i<256;++i,field=*(BYTE**)(field+0x18)){
+        // FField::NamePrivate at 0x20, UObject::NamePrivate at 0x18.
+        if(!namedWidget(names,field+(0x20-0x18),name))continue;
+        int offset=*(int*)(field+0x44);
+        if(*(int*)(field+0x30)!=1 || *(int*)(field+0x34)!=width ||
+           offset<0x28 || offset>size-width || offset%8)return -1;
+        return offset;
+    }
+    return -1;
+}
+static bool targetCenter(BYTE* base,const GameBuild& build,DWORD id,bool pickup,FVec3& center,BYTE** part=nullptr){
+    __try {
+        auto slot=liveEntry(base,build,id-1);
+        if(!slot)return false;
+        auto actor=*(BYTE**)(slot+8);
+        auto cls=*(BYTE**)(actor+16);
+        auto names=(BYTE**)(base+build.names);
+        if(!cls || (pickup?!isDroppedItem(names,cls):*(BYTE**)actor!=base+build.glass))return false;
+        int offset=targetProperty(names,cls,pickup?"KeyImage":"PaperFlipbook_Glass",sizeof(BYTE*));
+        if(offset<0)return false;
+        auto component=*(BYTE**)(actor+offset);
+        if(!component)return false;
+        auto instance=liveEntry(base,build,*(DWORD*)(component+12));
+        if(!instance || *(BYTE**)(instance+8)!=component || *(BYTE**)(component+0xa8)!=actor)return false;
+        auto scene=*(BYTE**)(component+16);
+        if(!namedWidget(names,scene,pickup?"StaticMeshComponent":"PaperFlipbookComponent"))return false;
+        for(int i=0;i<12 && scene && !namedWidget(names,scene,"SceneComponent");++i)
+            scene=*(BYTE**)(scene+0x40);
+        if(!namedWidget(names,scene,"SceneComponent"))return false;
+        // UE 5.8 SceneComponent.h: ClientAttachedChildren, NetOldAttachParent,
+        // Bounds, RelativeLocation, RelativeRotation. MathFwd.h defines
+        // FBoxSphereBounds as two double vectors and one double radius.
+        struct WorldBounds { FVec3 origin,extent; double radius; };
+        static_assert(sizeof(WorldBounds)==56,"UE 5.8 FBoxSphereBounds");
+        const int children=targetProperty(names,scene,"ClientAttachedChildren",16);
+        const int location=targetProperty(names,scene,"RelativeLocation",24);
+        if(children<0 || location!=children+16+8+sizeof(WorldBounds) ||
+           targetProperty(names,scene,"RelativeRotation",24)!=location+24)return false;
+        WorldBounds bounds;
+        memcpy(&bounds,component+location-sizeof(bounds),sizeof(bounds));
+        const auto& e=bounds.extent;
+        if(!(bounds.radius>0 && _finite(bounds.radius) && e.X>=0 && e.Y>=0 && e.Z>=0 &&
+             e.X+e.Y+e.Z>0 && _finite(e.X+e.Y+e.Z)))return false;
+        center=bounds.origin;
+        if(part)*part=component;
+        return _finite(center.X) && _finite(center.Y) && _finite(center.Z);
+    } __except(EXCEPTION_EXECUTE_HANDLER){return false;}
+}
+
+struct TargetFrame {
+    FVec3 centers[5];
+    unsigned ids[5],count;
+    WorldRay kind;
+    ULONGLONG tick;
+    void collect(BYTE* base,const GameBuild& build,const GlassSample& sample,
+                 const DWORD (&candidates)[5],ULONGLONG now){
+        tick=now;
+        kind=sample.ray();
+        for(unsigned i=0;i<sample.count && i<5;++i){
+            if(targetCenter(base,build,candidates[i],sample.pickup,centers[count]))
+                ids[count++]=candidates[i];
+        }
+    }
+    void publish(SpatialControl* room,const FamCamera& camera) const {
+        if(!room)return;
+        NearTarget result[5];
+        unsigned n=0;
+        if(count && camera.valid && camera.units>1 && camera.units<100000 && room->supported==kind){
+            // toGame is orthonormal. Its transpose recovers XR head space,
+            // including roll, pitch, centre-eye position and WorldToMeters.
+            FVec3 x=toGame({1,0,0},camera.rot),y=toGame({0,1,0},camera.rot),z=toGame({0,0,1},camera.rot);
+            for(unsigned i=0;i<count;++i){
+                auto project=[&](FVec3 axis){
+                    return float(((centers[i].X-camera.pos.X)*axis.X+(centers[i].Y-camera.pos.Y)*axis.Y+
+                                  (centers[i].Z-camera.pos.Z)*axis.Z)/camera.units);
+                };
+                RoomPoint point={project(x),project(y),project(z)};
+                if(point.z<0 && dotRoom(point,point)<4.f)result[n++]={point,ids[i]};
+            }
+        }
+        nearMailbox(room)->send(result,n,kind,tick);
+    }
+};
+
+#include "desk_world.h"
 static void detour_Draw(void* self, void* viewport, void* canvas)
 {
     long frame = InterlockedIncrement(&g_frames);
@@ -1267,6 +1448,17 @@ static void detour_Draw(void* self, void* viewport, void* canvas)
     }
 
     publish_world_state();
+    bool seatEnabled=false;
+    if(!g_drawDepth)g_exploreTrim={};
+    LONG seatCenter=0;
+    bool famEnabled=false;
+    TargetFrame targets={};
+    static GlassRoster roster={};
+    static const bool tableMode=GetPrivateProfileIntW(L"table",L"Enabled",1,pvr_path_w(L"frame.ini"))!=0;
+    static bool deskStage=false;
+    static ULONGLONG glassEffectUntil=0;
+    static DWORD carriedId=0;
+    DWORD highlight=0;
     if (void* base=world_view()) {
         static FilmGate gate;
         auto c=spatialControl(base);
@@ -1276,34 +1468,169 @@ static void detour_Draw(void* self, void* viewport, void* canvas)
         static ScreenKind screen=Normal;
         static int selectorIndex=-1;
         static bool modal=false;
+        static bool exploring=false;
+        static bool seatScene=false;
+        static bool settingsPage=false;
+        static CheckPage checking=NoCheck;
+        static bool changeDrink=false;
         ULONGLONG now=GetTickCount64();
-        if(g_knownCinema && now>=nextScan){
+        // Arm on the same tracked lift request that selects a drinking glass.
+        // No dependence on the simulated liquid level, which can empty first.
+        static LONG seenLift=0;
+        auto lift=liftRequest(c);
+        LONG entry=lift->seq;MemoryBarrier();
+        if(carriedId && entry==seenLift && now>lift->tick+280 && *liftAcknowledged(c)!=seenLift){
+            carriedId=0;g_drinkUntil=0;
+        }
+        if(tableMode && play && screen==Match && entry && !(entry&1) && entry!=seenLift){
+            DWORD id=lift->id,kind=lift->kind;auto tick=lift->tick;
+            const bool drinking=cardPreview(c)->drinkSerial==entry;
+            MemoryBarrier();
+            if(entry==lift->seq){
+                seenLift=entry;
+                if(id && kind==RayGlass && now>=tick && now-tick<250 && drinking){
+                    carriedId=id;g_drinkUntil=now+15000;
+                    logf("[drink] tracked lift id=%u age=%llu",id,now-tick);
+                }else if(carriedId){carriedId=0;g_drinkUntil=0;}
+            }
+        }
+        static bool coinWasPending=false;
+        const auto pending=coinBus(c)->pendingCard;
+        const bool newCoin=tableMode && play && pending && DWORD(now-pending)<250;
+        if(g_knownCinema && (now>=nextScan || (newCoin && !coinWasPending))){
+            coinWasPending=newCoin;
             nextScan=now+(screen==Match?45:90);
             UiLayout options={};
-            ScreenKind current=scanScreens((BYTE*)g_base,*g_build,&options,(float)g_fullW,(float)g_fullH,&selectorIndex);
+            uintptr_t frameTexture=0;
+            BYTE coinState=0;
+            auto coin=coinBus(c);
+            const bool coinPending=coin->pendingCard && DWORD(now-coin->pendingCard)<250;
+            ChoiceInk ink={};roster={};
+            HandScan::DiscardMarks marks{};
+            int vrPage=0;DWORD settingsTab=0;
+            const auto before=NativePrompts::adapter.changed;
+            ScreenKind current=scanScreens((BYTE*)g_base,*g_build,&options,(float)g_fullW,(float)g_fullH,&selectorIndex,&frameTexture,&coinState,coinPending,&ink,&roster,&vrPage,&settingsTab,tableMode && play,int(vrPageAt(c)->profile),&marks);
+            if(!before && NativePrompts::adapter.changed)logf("[vr] native UMG guide active, profile=%ld",vrPageAt(c)->profile);
+            // The reroll page keeps the two 更改/就是它了 choices. Read the
+            // page flag before tableMode clears palmOnly so this stays true
+            // even when gestures are turned off.
+            changeDrink=options.palmOnly && options.choice[0] && options.choice[1];
+            if(vrPageAt(c)->kind!=vrPage)logf("[vr] menu page=%d",vrPage);
+            vrPageAt(c)->publish(vrPage,DWORD(now),settingsTab);
+            if(!play || !tableMode || options.story || options.exploring || options.itemPage ||
+               options.palmOnly || options.cardPage || options.skill || now>=g_drinkUntil.load()){
+                g_drinkUntil=0;carriedId=0;
+            }
+            static unsigned previousPlayerCount=0;
+            if(previousPlayerCount!=ink.playerCount){
+                previousPlayerCount=ink.playerCount;
+                logf("[drink] player materials=%u",ink.playerCount);
+            }
+            AcquireSRWLockExclusive(&g_choiceLock);
+            g_choiceInk=ink;
+            ReleaseSRWLockExclusive(&g_choiceLock);
+            if(!play || options.exploring || options.checkPage || options.itemPage || (current!=Normal && current!=Match))coinState=0;
+            if(CoinBus::phase(coin->widget)!=coinState)logf("[coin] native=%u",coinState);
+            coin->publish(coinState,now);
+            // Inspecting or blessing a glass temporarily sets SelectedBy,
+            // just like drinking. Keep the 3D glass while its effect resolves.
+            auto input=touchBus(c);
+            if(!tableMode || !play || options.story || options.exploring || options.palmOnly)
+                glassEffectUntil=0;
+            else if(now-input->tapTime<250){
+                auto n=deckSkills(c)->get(input->tapId&0xffffff,now);
+                if(n==1 || n==4)glassEffectUntil=input->tapTime+3400;
+            }
+            deckSkills(c)->publish(options,now,[&](unsigned id){
+                BYTE* asset=nullptr;
+                unsigned code=cardSkill((BYTE*)g_base,*g_build,id,&asset);
+                if(code)marks.observe(id,asset);
+                return code;
+            });
+            if(g_frameTexture.exchange(frameTexture)!=frameTexture)
+                logf("[frame] T_MainGame_RunSkillFrame loaded=%d",frameTexture!=0);
             // A conversation can use the board renderer without being a battle.
             options.battle=battlePanel(current,options,play);
+            changeDrink=changeDrink && options.battle;
+
+            options.palmOnly=options.palmOnly && options.battle && tableMode;
+            options.coveredChoice=options.coveredChoice && tableMode;
+            bool hasHand=false;
+            if(options.cardPage){
+                auto hand=options.handInfo();
+                static DWORD prior[44]={};
+                for(unsigned j=0;j<options.count;++j)if(options.card[j]){
+                    hasHand=true;
+                    auto id=options.buttons[j].id;
+                    auto value=deckSkills(c)->get(id,now);
+                    if(value&32)hand.discard=1;
+                    auto key=id|(value<<24);
+                    if(key!=prior[j])logf("[cards] slot=%u id=%u skill=%u",j,id,value);
+                    prior[j]=key;
+                }
+                if(tableMode && options.battle && hand.discard){
+                    if(hand.selected)hand.marked=marks.inFan(options);
+                    options.setHand(hand);
+                }
+            }
+            options.palmDuel=tableMode && options.battle && (options.duel || hasHand) && options.cardPage;
+            deskStage=tableMode && (options.skill || (options.battle && !options.palmOnly && !options.checkPage &&
+                      !options.choice[0] && !options.choice[1] && (options.cardPage || c->supported==RayGlass || !options.fullPage)));
+            exploring=famExplore(options);
             static int lastBoard=-1;
-            int boardState=options.battle | (options.exploring<<1);
+            int boardState=int(options.battle) | (options.exploring<<1);
             if(lastBoard!=boardState){
                 lastBoard=boardState;
                 logf("[board] battle=%u search=%u viewport=%d",options.battle,options.exploring,current);
             }
-            modal=options.fullPage && options.count;
+            if(checking!=options.checkPage){
+                checking=options.checkPage;
+                logf("[check] page=%s buttons=%u world=%d",checking==CheckStatus?"status":checking==CheckHand?"hand":"closed",
+                     options.count,g_cupSupport);
+            }
+            static bool changeDrinkSeen=false;
+            if(changeDrink!=changeDrinkSeen){
+                changeDrinkSeen=changeDrink;
+                logf("[check] reroll=%d left=%u right=%u",changeDrink,options.choice[0],options.choice[1]);
+            }
+            if(g_skill!=options.skill){
+                g_skill=options.skill;
+                logf("[skill] active=%d back=%d skip=%d",!!g_skill,!!(g_skill&SkillBack),!!(g_skill&SkillSkip));
+            }
+            const bool coinAim=coinPending && !coinState && options.skill==(SkillActive|SkillBack);
+            settingsPage=vrPage>=2;
+            // Pausing during a hand must not move the camera back to the
+            // authored cut-in, or allow the hand layout to crop the settings.
+            if(!settingsPage)seatScene=seatStage(current,options,coinState || coinPending,seatScene);
+            modal=checking || coinState || options.itemPage || (!coinAim && (options.skill || (options.fullPage && options.count)));
+            if(settingsPage && play && (current==Normal || current==Match)){
+                modal=true;current=Match;
+                options.fullPage=true;options.battle=false;
+                options.palmOnly=options.palmDuel=options.coveredChoice=options.cardPage=false;
+                options.skill=0;options.choice[0]=options.choice[1]=0;
+                changeDrink=false;
+            }
             if(current!=Match && screenForControls(current,options,play)==Match){
                 current=Match;options.fullPage=true;
             }
-            if(current==Match || (current==Normal && !play)){
+            if(current==Match || storyScreen(current) || (current==Normal && !play)){
                 if(current==Match)options.arrange();
+                if(settingsPage && play){
+                    options.groupBody();
+                    options.panels[3].width*=VrComfort::read(base).menu*.01f;
+                }
                 gameUI(c)->send(options,now);
                 static ULONGLONG cardLog=0;
                 static unsigned lastRaised=0;
-                if((options.cardPage || options.statusButton) && (now>=cardLog || lastRaised!=options.raised)){
+                if((options.cardPage || options.statusButton || options.handButton) && (now>=cardLog || lastRaised!=options.raised)){
                     cardLog=now+1500;lastRaised=options.raised;
-                    logf("[cards] page=%u battle=%u duel=%u status=%u raised=%u slot=%d",options.cardPage,options.battle,options.duel,options.statusButton,options.raised,int(options.handPage)-1);
+                    auto hand=options.handInfo();
+                    if(hand.count || hand.discard)
+                        logf("[hand] count=%u discard=%u required=%u selected=%u mask=%x",hand.count,hand.discard,hand.required,hand.selected,hand.marked);
+                    logf("[cards] page=%u battle=%u duel=%u status=%u raised=%u slot=%d handCheck=%u",options.cardPage,options.battle,options.duel,options.statusButton,options.raised,int(options.handPage)-1,options.handButton);
                     for(unsigned i=0;i<options.count;i++){
                         auto& a=options.buttons[i];
-                        if(options.card[i] || a.id==options.duel || a.id==options.statusButton)
+                        if(options.card[i] || a.id==options.duel || options.isCheck(a.id))
                             logf("[cards] id=%u angle=%d uv=%.3f,%.3f..%.3f,%.3f",a.id,options.card[i]?int(options.card[i])-90:0,a.l,a.t,a.r,a.b);
                     }
                 }
@@ -1334,19 +1661,63 @@ static void detour_Draw(void* self, void* viewport, void* canvas)
         if(film!=!!g_film) logf("[cinema] active=%d signal=%ld screen=%d",film,g_movieSignal,screen);
         g_film=film;
         c->status=film;
-        const bool allowSelection=g_cupSupport && play && !film && !modal &&
+        seatEnabled=play && g_stereoOn && seatScene && !film;
+        if(!g_drawDepth && play && g_stereoOn && !film && !seatScene &&
+           (screen==Normal || screen==Match) && (exploring || settingsPage))
+            g_exploreTrim=VrComfort::read(base);
+        *seatTick(c)=seatEnabled?LONG(now):0;
+        seatCenter=c->center;
+        const bool allowSelection=g_cupSupport && play && !film && !modal && !changeDrink &&
             !useTheatre(screen) && screen!=PlayerAnimation;
-        auto glasses=allowSelection?sampleSelector((BYTE*)g_base,*g_build,selectorIndex):GlassSample{};
-        glassMailbox(base)->send(glasses,now);
-        c->supported=glasses.count!=0;
+        auto bus=touchBus(c);
+        auto mailbox=glassMailbox(base);
+        const bool traced=allowSelection && selectionRay(c->enabled) && c->enabled==c->supported &&
+            bus->rayTime>bus->raySince && bus->rayTime>mailbox->since && now-bus->rayTime<100;
+        auto actor=traced?g_cursorOwner.actor((BYTE*)g_base,*g_build):nullptr;
+        DWORD candidates[5]={};
+        auto glasses=allowSelection?sampleSelector((BYTE*)g_base,*g_build,selectorIndex,actor,&candidates):GlassSample{};
+        if(glasses.ray()==RayGlass)highlight=glasses.selected;
+        if(!g_drawDepth && glasses.count && g_stereoOn)
+            targets.collect((BYTE*)g_base,*g_build,glasses,candidates,now);
+        auto prior=mailbox->value;
+        if(prior.ray()!=glasses.ray() || prior.count!=glasses.count || prior.mode!=glasses.mode ||
+           prior.selected!=glasses.selected || prior.componentHit!=glasses.componentHit)
+            logf("[selection] kind=%ld count=%u mode=%u target=%u component=%d",long(glasses.ray()),
+                 glasses.count,glasses.mode,glasses.selected,glasses.componentHit);
+        auto receipt=allowSelection?readGlassReceipt((BYTE*)g_base,*g_build,liftRequest(c),now):GlassReceipt{};
+        mailbox->send(glasses,now,receipt);
+        const bool inspect=g_cupSupport && play && !film && screen==Match &&
+            (checking==CheckStatus || changeDrink);
+        c->supported=inspect?RayInspect:glasses.ray();
+        famEnabled=exploring && play && !modal && !film && g_stereoOn &&
+                   (screen==Normal || screen==Match) && c->supported==RayOff;
         // The headset deliberately waits for camera motion to settle. The
         // monitor must mask the SBS scene during that wait as well.
         *desktopState(c)=monitorMode(g_stereoOn!=0,play,g_hudDup!=0,film,screen,cameraAway());
     }
 
+    if(!g_drawDepth){
+        g_famCamera.valid=false;
+        if(seatEnabled!=g_seat.active || (seatEnabled && seatCenter!=g_seat.serial))
+            logf("[seat] active=%d center=%ld base=(0,-88,165) targetDistance=52uu at 100uu/m",seatEnabled,seatCenter);
+        g_seat.begin(seatEnabled,seatCenter,GetTickCount64());
+    }
+    DeskWorld desk={};
+    if(!g_drawDepth && g_seat.tracked && g_knownCinema && g_base && g_build){
+        auto room=active_room();
+        DWORD broken=room && tableMode?cardPreview(room)->fractured(GetTickCount64(),room->center):0;
+        if(room && (deskStage || carriedId || broken || (room->supported==RayGlass && tableMode)))
+            desk.prepare(room,roster,highlight,GetTickCount64()<glassEffectUntil,carriedId,broken);
+    }
     ++g_drawDepth;
     g_origDraw(self, viewport, canvas);
     --g_drawDepth;
+    if(!g_drawDepth){
+        auto room=active_room();
+        desk.finish(room,g_famCamera);
+        targets.publish(room,g_famCamera);
+        famUpdate(room,famEnabled);
+    }
 }
 
 // ---- near allocation & absolute jumps ----------------------------------------
@@ -1432,7 +1803,7 @@ static BYTE* alloc_near(void* target, SIZE_T size)
     return NULL;
 }
 
-// Only the cursor hit-test used by the glass selector. Every unrelated
+// Only the cursor hit-test used for registered selections or BP_Drink hover. Every unrelated
 // query uses the original deprojection and never consumes a controller pose.
 using CursorProject=bool (*)(void*,const void*,FVec3*,FVec3*);
 static CursorProject nativeProject;
@@ -1447,12 +1818,17 @@ static bool glassProject(void* pc,const void* xy,FVec3* source,FVec3* direction)
     auto room=active_room();
     if(!g_film && !g_drawDepth && pc && source && direction && g_headView && room &&
        readHand(room,h,d,GetTickCount64())) {
-        FVec3 pos={};FRot rot={};
-        detour_PlayerView(pc,&pos,&rot);
+        FVec3 pos={};FRot rot={};double units=100.;
+        if(g_seat.active){
+            if(!g_seat.fresh(GetTickCount64(),room->center))return false;
+            auto& cam=g_seat.rendered;
+            pos=cam.pos;rot=cam.rot;units=cam.units;
+        }else detour_PlayerView(pc,&pos,&rot);
         FVec3 offset=toGame(h,rot),v=toGame(d,rot);
         if(_finite(v.X)&&_finite(v.Y)&&_finite(v.Z)&&_finite(pos.X)&&_finite(pos.Y)&&_finite(pos.Z)){
-            *source={pos.X+100*offset.X,pos.Y+100*offset.Y,pos.Z+100*offset.Z};
+            *source={pos.X+units*offset.X,pos.Y+units*offset.Y,pos.Z+units*offset.Z};
             *direction=v;
+            if(g_build && selectionRay(room->enabled))g_cursorOwner.observe((BYTE*)g_base,*g_build,(BYTE*)pc);
             touchBus(room)->rayTime=GetTickCount64();
             return true;
         }
@@ -1679,12 +2055,15 @@ typedef char sf_off_check[(offsetof(SF_Batch, clip) == 56 && offsetof(SF_Batch, 
 #define SF_MAX_BATCH  1024
 #define SF_MAX_CLIPS  128
 #define SF_MAX_ZONES  64
-#define SF_SLOTS      64                       // per-call records kept for deferral
+constexpr int sfTileLimit=13; // 2 side notches, status, Back and four flat tiles
+// Allow one extra pass per eye on a split failure, plus the common
+// frame, hand, choice, dialogue and player filters.
+#define SF_SLOTS      (8 * (2 * (sfTileLimit + 1) + 5))
 #define SF_SLOT_BYTES (512 * 1024)
 
 // A fixed ring, never an ever-growing heap: the pass may be recorded into RDG and read
 // back later in the frame, so the newest records must stay untouched, but old slots are
-// recycled instead of leaked.  8 slots x 8 frames is far beyond any in-flight frame.
+// recycled instead of leaked. Keep at least eight complete match frames.
 static unsigned char* g_sfArena = NULL;
 static volatile LONG  g_sfSlot  = 0;
 static volatile LONG  g_sfFallbacks = 0;
@@ -1712,6 +2091,490 @@ static void* sf_take(unsigned char** p, unsigned char* end, size_t n)
     return r;
 }
 
+static_assert(offsetof(SF_Batch,resource)==64,"Slate shader resource offset");
+// In Shipping, FSlateBaseUTextureResource::TextureObject follows the
+// FSlateShaderResource vptr. No texture or widget is modified.
+static bool sf_frame_batch(const SF_Batch& batch,uintptr_t texture){
+    if(!texture || !batch.resource || batch.custom || batch.instance)return false;
+    uintptr_t identity=0;
+    memcpy(&identity,(const BYTE*)batch.resource+sizeof(void*),sizeof(identity));
+    return identity==texture;
+}
+
+// Detach just the frame batches before choosing the native, stereo or fallback
+// path. Preserve indices, layer ranges, and the lifetime of deferred RDG data.
+static int sf_remove_frame(const void*& batchView,int& first,uintptr_t texture){
+    if(!texture || !batchView || first<0)return 0;
+    __try{
+        auto src=(const SF_View*)batchView;
+        if(!src->data || src->num<=0 || src->num>SF_MAX_BATCH)return 0;
+        SF_View* view=nullptr;
+        SF_Batch* copy=nullptr;
+        int head=first,prev=-1,removed=0,visited=0;
+        for(int i=first;i>=0;i=src->data[i].next){
+            if(i>=src->num || ++visited>src->num)return 0;
+            auto& b=src->data[i];
+            if(!sf_frame_batch(b,texture)){prev=i;continue;}
+            if(!copy){
+                static_assert(sizeof(SF_View)+sizeof(SF_Batch)*SF_MAX_BATCH<=SF_SLOT_BYTES,"frame list");
+                view=(SF_View*)sf_slot_begin();
+                if(!view)return 0;
+                copy=(SF_Batch*)(view+1);
+                memcpy(copy,src->data,sizeof(SF_Batch)*src->num);
+                *view={copy,src->num,0};
+            }
+            if(prev<0)head=b.next;
+            else copy[prev].next=b.next;
+            ++removed;
+        }
+        if(removed){batchView=view;first=head;}
+        return removed;
+    }__except(EXCEPTION_EXECUTE_HANDLER){return 0;}
+}
+
+static bool sf_text_batch(const SF_Batch& b)
+{
+    return b.shaderType==2 || b.shaderType==8 || b.shaderType==9;
+}
+
+#include "slate_dialogue.h"
+
+// Layer adjacency alone does not imply the same caption. Respect a
+// separate source scissor, even before either eye has been projected.
+static bool sf_disjoint(const SF_Clip* a,const SF_Clip* b){
+    if(!a || !b || a==b)return false;
+    __try{
+        if(a->scissor.set!=1 || b->scissor.set!=1)return false;
+        const auto& x=a->scissor.value;const auto& y=b->scissor.value;
+        if(!(x.tl.x<x.br.x && x.tl.y<x.br.y && y.tl.x<y.br.x && y.tl.y<y.br.y))return false;
+        return x.br.x<=y.tl.x || y.br.x<=x.tl.x || x.br.y<=y.tl.y || y.br.y<=x.tl.y;
+    }__except(EXCEPTION_EXECUTE_HANDLER){return false;}
+}
+
+// WB_Choise paints adjacent left/right animation quads, then its two HandUI
+// brushes, optional fee icon and text. Focus moves the entire layer range.
+// Detach that range once for both eyes, retaining help, score and hand check.
+// When a hand menu enters, its first paint can precede the next widget
+// scan. Detect the actual painted hand/card resources during this gap.
+static bool sf_pending_hands(const void* batchView,int first){
+    if(!batchView || first<0)return false;
+    AcquireSRWLockShared(&g_choiceLock);
+    auto ink=g_choiceInk;
+    ReleaseSRWLockShared(&g_choiceLock);
+    __try{
+        auto src=(const SF_View*)batchView;
+        if(!src->data || src->num<=0 || src->num>SF_MAX_BATCH)return false;
+        int visited=0;
+        for(int i=first;i>=0;i=src->data[i].next){
+            if(i>=src->num || ++visited>src->num)return false;
+            auto& b=src->data[i];
+            if(b.custom || b.instance || b.shaderType || !b.resource)continue;
+            uintptr_t id=0;
+            memcpy(&id,(const BYTE*)b.resource+sizeof(void*),sizeof(id));
+            if(id && (ink.has(id) || ink.isCard(id)))return true;
+        }
+    }__except(EXCEPTION_EXECUTE_HANDLER){return false;}
+    return false;
+}
+static bool sf_remove_choices(const void*& batchView,int& first,const ChoiceInk& ink,bool single=false){
+    if(!ink.n || !batchView || first<0)return false;
+    __try{
+        auto src=(const SF_View*)batchView;
+        if(!src->data || src->num<=0 || src->num>SF_MAX_BATCH)return false;
+        int order[SF_MAX_BATCH],n=0,start=-1,end=-1,inkLayer=0;
+        const SF_Clip* artClip=nullptr;
+        for(int i=first;i>=0;i=src->data[i].next){
+            if(i>=src->num || n==src->num)return false;
+            order[n++]=i;
+            auto& b=src->data[i];
+            if(b.custom || b.instance)continue;
+            uintptr_t id=0;
+            if(!b.shaderType && b.resource)memcpy(&id,(const BYTE*)b.resource+sizeof(void*),sizeof(id));
+            if(id && ink.has(id)){
+                if(start<0){
+                    if(n<(single?2:3))return false;
+                    auto& z=src->data[order[n-2]];
+                    if(z.shaderType || z.nv!=4 || b.layer-z.layer!=(single?21:11))return false;
+                    start=n-2;
+                    if(!single){
+                        auto& a=src->data[order[n-3]];
+                        if(a.shaderType || a.nv!=4 || z.layer-a.layer!=13)return false;
+                        --start;
+                    }
+                }
+                end=n-1;inkLayer=b.layer;artClip=b.clip;
+            }else if(end==n-2 && start>=0 && b.layer>=inkLayer && b.layer-inkLayer<=32 &&
+                     sf_text_batch(b) && !sf_disjoint(artClip,b.clip))end=n-1;
+            else if(start>=0)break;
+        }
+        if(start<0 || end<start)return false;
+        auto after=src->data[order[end]].next;
+        if(!start){first=after;return true;}
+        auto view=(SF_View*)sf_slot_begin();
+        if(!view)return false;
+        auto copy=(SF_Batch*)(view+1);
+        memcpy(copy,src->data,sizeof(SF_Batch)*src->num);
+        copy[order[start-1]].next=after;
+        *view={copy,src->num,0};batchView=view;
+        return true;
+    }__except(EXCEPTION_EXECUTE_HANDLER){return false;}
+}
+// A raised card and its description paint the same source pixels. Scissoring
+// alone duplicates the card behind the text. Classify the live list once,
+// then select matching batches while building each eye's private links.
+struct SF_PalmLayers {
+    enum Group : BYTE { Hud, Info, Check, Hidden, Wallet, Challenge, Readout, Counter };
+    BYTE group[SF_MAX_BATCH];
+    bool info,check,isolateCoin,strict,walletOnly,discard;
+    unsigned readouts;
+    unsigned cardsHidden;
+    bool read(const void* batchView,int first,const ChoiceInk& ink,bool cards){
+        if(!batchView || first<0)return false;
+        __try{
+            auto v=(const SF_View*)batchView;
+            if(!v->data || v->num<1 || v->num>SF_MAX_BATCH)return false;
+            memset(group,0,sizeof(group));info=check=false;cardsHidden=readouts=0;
+            int visited=0,infoStart=-1,checkStart=-1,moneyStart=-1;
+            const SF_Clip *infoClip=nullptr,*checkClip=nullptr,*moneyClip=nullptr;
+            for(int i=first;i>=0;i=v->data[i].next){
+                if(i>=v->num || ++visited>v->num)return false;
+                auto& b=v->data[i];
+                uintptr_t id=0;
+                if(!b.shaderType && b.resource && !b.custom && !b.instance)
+                    memcpy(&id,(const BYTE*)b.resource+sizeof(void*),sizeof(id));
+                // The currency strip animates in before WB_Coin has stable
+                // bounds. Keep its brush and two value runs on the left tile
+                // only, including the last frame after that tile disappears.
+                if(id && id==ink.wallet){
+                    checkStart=infoStart=-1;
+                    moneyStart=b.layer;moneyClip=b.clip;group[i]=Wallet;continue;
+                }
+                if(moneyStart>=0){
+                    if(b.layer>=moneyStart && b.layer-moneyStart<=12 && !sf_disjoint(moneyClip,b.clip) &&
+                       (b.shaderType==2 || b.shaderType==8 || b.shaderType==9)){
+                        group[i]=Wallet;continue;
+                    }
+                    moneyStart=-1;
+                }
+                if(walletOnly)continue;
+                if(id && cards && ink.isCard(id)){group[i]=Hidden;++cardsHidden;continue;}
+                if(id && ink.isInfo(id)){
+                    info=true;infoStart=b.layer;infoClip=b.clip;checkStart=-1;
+                }else if(id && id==ink.check){
+                    check=true;checkStart=b.layer;checkClip=b.clip;infoStart=-1;
+                }
+                // StatusCheckButton paints a fill, a normal/hover border and
+                // its label. The help glyph is the last description batch.
+                if(checkStart>=0 && b.layer>=checkStart && b.layer-checkStart<=14 && !sf_disjoint(checkClip,b.clip))group[i]=Check;
+                else if(infoStart>=0 && b.layer>=infoStart && b.layer-infoStart<=135 && !sf_disjoint(infoClip,b.clip)){
+                    group[i]=Info;
+                    if(id && id==ink.help)infoStart=-1;
+                }else if((id && id==ink.help) || sf_text_batch(b)){
+                    // Text can be submitted without its background in the
+                    // same pass. Preserve the HUD copy outside the crop.
+                    group[i]=Readout;++readouts;
+                }
+            }
+            return true;
+        }__except(EXCEPTION_EXECUTE_HANDLER){return false;}
+    }
+    bool show(int i,Group surface)const{
+        if(group[i]==Hidden)return false;
+        if(group[i]==Wallet)return surface==Wallet;
+        if(walletOnly)return true;
+        if(surface==Wallet || surface==Counter){
+            if(isolateCoin)return group[i]==Readout;
+            surface=Hud;
+        }
+        if(surface==Challenge)surface=Info;
+        if(isolateCoin)return (surface==Info || surface==Check) && group[i]==surface;
+        if(surface==Info && !info){
+            // Only glyph runs and the original help icon can cross into a
+            // missing panel. Never replay a leftover card, fee or coin quad.
+            return !discard && (strict ? group[i]==Readout : group[i]!=Check);
+        }
+        if(surface==Check && !check)
+            return strict ? group[i]==Readout : group[i]!=Info;
+        if(surface==Hud && group[i]==Readout)return true;
+        return group[i]==surface;
+    }
+};
+
+static bool sf_use_hands()
+{
+    static const bool on =
+        GetPrivateProfileIntW(L"table",L"Enabled",1,pvr_path_w(L"frame.ini"))!=0;
+    return on;
+}
+
+static bool sf_deck_discard(const UiLayout& ui,SpatialControl* room,ULONGLONG now)
+{
+    if(!room || !ui.cardPage)return false;
+    auto skills=deckSkills(room);
+    for(unsigned i=0;i<ui.count;++i)
+        if(ui.card[i] && (skills->get(ui.buttons[i].id,now)&32u))return true;
+    return false;
+}
+
+static bool sf_ui_discard(const UiLayout& ui,SpatialControl* room,ULONGLONG now)
+{
+    return ui.handInfo().discard || sf_deck_discard(ui,room,now);
+}
+
+static uintptr_t sf_batch_identity(const SF_Batch& b)
+{
+    if(b.shaderType || !b.resource || b.custom || b.instance)return 0;
+    uintptr_t id=0;
+    memcpy(&id,(const BYTE*)b.resource+sizeof(void*),sizeof(id));
+    return id;
+}
+
+static slate_mask::Role sf_batch_role(const SF_Batch& b,const ChoiceInk& ink)
+{
+    const uintptr_t id=sf_batch_identity(b);
+    if(!id)return slate_mask::Other;
+    if(ink.isCard(id))return slate_mask::Card;
+    if(id==ink.fee)return slate_mask::Fee;
+    if(ink.has(id))return slate_mask::HandArt;
+    for(unsigned i=0;i<ink.playerCount;++i)
+        if(ink.player[i]==id)return slate_mask::Player;
+    if(id==ink.check)return slate_mask::Check;
+    if(ink.isInfo(id))return slate_mask::Info;
+    if(id==ink.help)return slate_mask::Help;
+    if(id==ink.wallet)return slate_mask::Wallet;
+    return ink.extraRole(id);
+}
+
+struct SF_RoleList {
+    int order[SF_MAX_BATCH];
+    BYTE role[SF_MAX_BATCH];
+    int n;
+};
+
+static bool sf_collect_roles(const void* batchView,int first,const ChoiceInk& ink,
+                             SF_RoleList& out)
+{
+    out.n=0;
+    if(!batchView || first<0)return false;
+    __try
+    {
+        auto src=(const SF_View*)batchView;
+        if(!src->data || src->num<=0 || src->num>SF_MAX_BATCH)return false;
+        int i=first,visited=0;
+        while(i>=0)
+        {
+            if(i>=src->num || ++visited>src->num)return false;
+            out.order[out.n]=i;
+            out.role[out.n]=BYTE(sf_batch_role(src->data[i],ink));
+            ++out.n;
+            i=src->data[i].next;
+        }
+        return true;
+    }
+    __except(EXCEPTION_EXECUTE_HANDLER) { out.n=0; return false; }
+}
+
+static int sf_filter_masked_batches(const void*& batchView,int& firstBatch,
+                                    const ChoiceInk& ink,
+                                    const slate_mask::Plan& plan,bool discard)
+{
+    if(!plan.active || firstBatch<0)return 0;
+    SF_RoleList list{};
+    if(!sf_collect_roles(batchView,firstBatch,ink,list) || !list.n)return 0;
+    const auto src=(const SF_View*)batchView;
+    bool drop[SF_MAX_BATCH]={};
+    bool infoSeen=false;
+    int infoStart=-1,checkStart=-1;
+    bool artOpen=false,discardOpen=false;
+    const SF_Clip *artClip=nullptr,*discardClip=nullptr,*checkClip=nullptr;
+    int artLast=-1,artFrom=-1;
+    int discardFrom=0,discardLast=0;
+    for(int k=0;k<list.n;++k)
+    {
+        const int index=list.order[k];
+        const SF_Batch& b=src->data[index];
+        const slate_mask::Role role=slate_mask::Role(list.role[k]);
+        const bool previewInfo=role==slate_mask::Info && !infoSeen;
+        if(role==slate_mask::Wallet)infoStart=checkStart=-1;
+        if(role==slate_mask::Info && !infoSeen)
+        {
+            infoSeen=true;
+            infoStart=b.layer;
+            checkStart=-1;
+        }
+        else if(role==slate_mask::Check)
+        {
+            checkStart=b.layer;checkClip=b.clip;
+            infoStart=-1;
+        }
+        BYTE group=0;
+        if(checkStart>=0 && b.layer>=checkStart && b.layer-checkStart<=14 && !sf_disjoint(checkClip,b.clip))group=2;
+        else if(infoStart>=0 && b.layer-infoStart<=135)
+        {
+            group=1;
+            if(role==slate_mask::Help)infoStart=-1;
+        }
+        bool hide=false;
+        if(role==slate_mask::Card && plan.stripCards)hide=true;
+        if(role==slate_mask::Player && (plan.stripHandArt || plan.stripCoin))hide=true;
+        if(role==slate_mask::Backdrop && plan.stripBackdrop)hide=true;
+        if(role==slate_mask::DiscardCheck && plan.stripDiscardCheck)hide=true;
+        if(role==slate_mask::Coin && plan.stripCoin)hide=true;
+        if(group==2 && plan.stripHandCheck)hide=true;
+        const bool handBrush=role==slate_mask::HandArt || (role==slate_mask::Fee && group!=1);
+        if(handBrush && plan.stripHandArt)
+        {
+            hide=true;
+            if(!artOpen)artFrom=b.layer;
+            artOpen=true;artClip=b.clip;
+            artLast=b.layer;
+        }
+        if(plan.stripHandArt && artOpen && !handBrush)
+        {
+            const bool barrier=role==slate_mask::Fee || role==slate_mask::Wallet ||
+                role==slate_mask::Info || role==slate_mask::Help ||
+                role==slate_mask::Check || role==slate_mask::Backdrop ||
+                role==slate_mask::Card || role==slate_mask::DiscardCheck ||
+                role==slate_mask::Coin;
+            if(barrier || b.layer-artLast>32 || b.layer-artFrom>96)artOpen=false;
+            else if(sf_text_batch(b) && b.layer>=artLast && !sf_disjoint(artClip,b.clip))
+            {
+                hide=true;
+                artLast=b.layer;
+            }
+        }
+        if(plan.stripDiscardInfo && discard)
+        {
+            const bool barrier=role==slate_mask::Check || role==slate_mask::Help ||
+                role==slate_mask::Backdrop || role==slate_mask::Card ||
+                role==slate_mask::Wallet || role==slate_mask::DiscardCheck || role==slate_mask::Coin;
+            if(discardOpen && (barrier || b.layer-discardLast>32 ||
+                               b.layer-discardFrom>64))discardOpen=false;
+            if(role==slate_mask::Info && !previewInfo)
+            {
+                hide=true;
+                discardOpen=true;discardClip=b.clip;
+                discardFrom=b.layer;
+                discardLast=b.layer;
+            }
+            else if(discardOpen && sf_text_batch(b) && b.layer>=discardLast && !sf_disjoint(discardClip,b.clip))
+            {
+                hide=true;
+                discardLast=b.layer;
+            }
+        }
+        if(hide){drop[k]=true;}
+    }
+    int removed=0;
+    for(int k=0;k<list.n;++k)if(drop[k])++removed;
+    if(!removed)return 0;
+    auto view=(SF_View*)sf_slot_begin();
+    if(!view)return 0;
+    auto copy=(SF_Batch*)(view+1);
+    memcpy(copy,src->data,sizeof(SF_Batch)*src->num);
+    int previous=-1,head=-1;
+    for(int k=0;k<list.n;++k)
+    {
+        if(drop[k])continue;
+        const int index=list.order[k];
+        if(previous<0)head=index;
+        else copy[previous].next=index;
+        previous=index;
+    }
+    if(previous>=0)copy[previous].next=-1;
+    *view={copy,src->num,0};
+    batchView=view;
+    firstBatch=head;
+    return removed;
+}
+
+static bool sf_prepare_hand_mask(const void*& batchView,int& firstBatch,ULONGLONG now,
+                                 bool& choiceHandled,bool& choiceDetached,
+                                 slate_mask::Plan& plan)
+{
+    choiceHandled=false;
+    choiceDetached=false;
+    if(!sf_use_hands() || !g_stereoOn)return false;
+    auto room=active_room();
+    if(!room || firstBatch<0)return false;
+    AcquireSRWLockShared(&g_choiceLock);
+    const auto ink=g_choiceInk;
+    ReleaseSRWLockShared(&g_choiceLock);
+    UiLayout ui{};
+    ULONGLONG stamp=0;
+    const bool uiReady=gameUI(room)->get(ui,now,&stamp);
+    const bool excluded=uiReady &&
+        (ui.skill || ui.itemPage || ui.checkPage || ui.story || ui.exploring);
+    SF_RoleList listed{};
+    if(!sf_collect_roles(batchView,firstBatch,ink,listed))return false;
+    bool hasArt=false,hasCard=false,hasBackdrop=false,hasDiscardCheck=false,hasCoin=false;
+    for(int i=0;i<listed.n;++i)
+    {
+        switch(slate_mask::Role(listed.role[i]))
+        {
+        case slate_mask::Card:hasCard=true;break;
+        case slate_mask::Fee:
+        case slate_mask::HandArt:hasArt=true;break;
+        case slate_mask::Backdrop:hasBackdrop=true;break;
+        case slate_mask::DiscardCheck:hasDiscardCheck=true;break;
+        case slate_mask::Coin:hasCoin=true;break;
+        default:break;
+        }
+    }
+    const bool evidence=hasArt || hasCard || hasBackdrop || hasDiscardCheck;
+    const bool hand=!excluded && (evidence ||
+        (uiReady && (ui.cardPage || ui.palmOnly || ui.palmDuel || ui.coveredChoice)));
+    // WB_Choise owns HandCheck, while BeforeStart owns StatusCheck and both
+    // use T_StatusCheckButton_Fill. If the scan has not published the button
+    // id yet, the first painted hand art still identifies the choice page.
+    const bool choiceEvidence=hasArt && !hasCard && !hasBackdrop && !hasDiscardCheck;
+    bool discard=false;
+    if(uiReady && !excluded)discard=sf_ui_discard(ui,room,now);
+    discard=discard || hasDiscardCheck;
+    bool coinSignal=false,trackedFlip=false;
+    if(auto box=coinBus(room))
+    {
+        const ULONGLONG widget=box->widget;
+        const bool phase=CoinBus::phase(widget)!=0 && CoinBus::fresh(widget,now);
+        const bool pending=box->pendingCard &&
+            DWORD(now-(ULONGLONG)(DWORD)box->pendingCard)<180;
+        coinSignal=phase || pending;
+        trackedFlip=phase && pending;
+    }
+    static ULONGLONG lastCoin=0;
+    if(coinSignal)lastCoin=now;
+    const bool coin=coinSignal ||
+        (hasCoin && lastCoin && now>=lastCoin && now-lastCoin<750);
+    slate_mask::Input input{};
+    input.gesture=true;
+    input.hand=hand;
+    input.discard=discard;
+    input.handCheck=(uiReady && ui.handButton!=0) || choiceEvidence ||
+        (uiReady && ui.palmOnly && !ui.cardPage && !ui.statusButton);
+    input.status=uiReady && ui.statusButton!=0;
+    // During a tracked flip, secondary passes can contain the native
+    // result or a backdrop without the coin brush. Isolate those too.
+    input.coin=trackedFlip || (coin && hasCoin);
+    plan=slate_mask::makePlan(input);
+    static LONG lastMaskState=-1;
+    const LONG maskState=LONG(plan.active) | (LONG(plan.stripCards)<<1) |
+        (LONG(plan.stripHandArt)<<2) | (LONG(plan.stripBackdrop)<<3) |
+        (LONG(plan.stripHandCheck)<<4) | (LONG(plan.stripDiscardInfo)<<5) |
+        (LONG(plan.stripCoin)<<6);
+    if(InterlockedExchange(&lastMaskState,maskState)!=maskState)
+        logf("[mask] active=%d hand=%d discard=%d handCheck=%d status=%d coin=%d",
+             int(plan.active),int(hand),int(discard),int(input.handCheck),
+             int(input.status),int(input.coin));
+    if(!plan.active)return false;
+    if(hand && uiReady && (ui.palmOnly || ui.palmDuel || ui.coveredChoice))
+    {
+        choiceHandled=true;
+        choiceDetached=sf_remove_choices(batchView,firstBatch,ink,ui.palmDuel);
+        if(firstBatch<0)return true;
+    }
+    sf_filter_masked_batches(batchView,firstBatch,ink,plan,discard);
+    return true;
+}
 static void sf_zone_affine(SF_Zone* z, float sx, float sy, float dx, float dy)
 {
     SF_V2* v[4] = { &z->tl, &z->tr, &z->bl, &z->br };
@@ -1781,7 +2644,7 @@ static bool independent_panels(const SF_View* view,int first,const UiLayout& ui,
 
 static void fit_panels(UiLayout& ui,const SF_View* view,int first,int w,int h)
 {
-    if(ui.activeCount()<=1)return;
+    if(ui.skill || ui.activeCount()<=1)return;
     if(!ui.grouped){
         if(independent_panels(view,first,ui,w,h))return;
         ui.groupBody();
@@ -1798,12 +2661,14 @@ static void fit_panels(UiLayout& ui,const SF_View* view,int first,int w,int h)
 // sx/sy/tx/ty: the same NDC affine the matrix got, used to move the clip zones
 static int sf_build_eye(const void* in, const void* viewPtr, int firstBatch,
                         float sx, float sy, float tx, float ty,
-                        int w, int h, int secondEye, void** outIn, void** outView,const BoardEye* board,const Tile* tile=nullptr,int* start=nullptr)
+                        int w, int h, int secondEye, void** outIn, void** outView,const BoardEye* board,const Tile* tile=nullptr,int* start=nullptr,bool keyOnly=false,
+                        const SF_PalmLayers* layers=nullptr,SF_PalmLayers::Group surface=SF_PalmLayers::Hud,
+                        const sf_dialogue::Plan* speech=nullptr,bool speechOnly=false)
 {
-    if (!in || !viewPtr || !outIn || !outView) return 0;
+    if (!in || !viewPtr || !outIn || !outView || (keyOnly && (!tile || !board || !start))) return 0;
     SF_View view;
     memcpy(&view, viewPtr, sizeof(view));
-    if (view.num < 1 || view.num > SF_MAX_BATCH) return 0;
+    if (!view.data || view.num < 1 || view.num > SF_MAX_BATCH) return 0;
     if (firstBatch < 0 || firstBatch >= view.num) return 0;
 
     const float dx = (1.0f - sx + tx) * (float)w * 0.5f;
@@ -1847,6 +2712,12 @@ static int sf_build_eye(const void* in, const void* viewPtr, int firstBatch,
         if (i >= view.num || seen[i]) return 0;
         seen[i] = 1;
         SF_Batch& b = batches[i];
+        if(speech && bool(speech->upper[i])!=speechOnly){i=b.next;continue;}
+        if(!speechOnly && layers && !layers->show(i,surface)){i=b.next;continue;}
+        // A blur is a post-process, not an ordinary quad constrained by our
+        // scissor. Neither native key uses a custom drawer or stencil mask.
+        if(keyOnly && (b.custom || b.instance || b.shaderType==5 || b.shaderType==6 ||
+                       b.shaderType>10 || (b.clip && b.clip->stencil.num))){i=b.next;continue;}
         if (b.nv < 0 || b.ni < 0 || b.nv > 1000000 || b.ni > 1000000) return 0;
         if (b.custom || b.instance || b.shaderType > 10)
         {
@@ -1868,16 +2739,26 @@ static int sf_build_eye(const void* in, const void* viewPtr, int firstBatch,
                 if (c->stencil.num < 0 || c->stencil.num > SF_MAX_ZONES) return 0;
                 if (c->stencil.num > 0)
                 {
-                    SF_Zone* z = (SF_Zone*)sf_take(&p, end,
-                                                   (size_t)c->stencil.num * sizeof(SF_Zone));
-                    if (!z) return 0;
-                    memcpy(z, b.clip->stencil.data, (size_t)c->stencil.num * sizeof(SF_Zone));
-                    c->stencil.data = z;
+                    // Slate uses either scissor or stencil. Setting scissor on
+                    // a masked batch would turn off its original stencil.
+                    // Intersect the private stencil stack with the source tile
+                    // before projecting every quad into this eye.
+                    const int n=c->stencil.num;
+                    if(!c->stencil.data || c->stencil.max<n)return 0;
+                    const bool partial=board && tile && !c->scissor.set &&
+                        (tile->l>0 || tile->t>0 || tile->r<1 || tile->b<1);
+                    const int total=n+int(partial);
+                    if(total>SF_MAX_ZONES)return 0;
+                    auto z=(SF_Zone*)sf_take(&p,end,size_t(total)*sizeof(SF_Zone));
+                    if(!z)return 0;
+                    memcpy(z,c->stencil.data,size_t(n)*sizeof(SF_Zone));
+                    if(partial){
+                        float x=tile->l*w,y=tile->t*h,r=tile->r*w,d=tile->b*h;
+                        z[n]={{x,y},{r,y},{x,d},{r,d},2};
+                    }
+                    c->stencil={z,total,total};
                 }
                 if(board) {
-                    // Full-width panels clip the horizontal split in the vertex
-                    // projection. Keep the native stencil for its own mask.
-                    if(tile && c->stencil.num && (tile->l!=0 || tile->r!=1))return 0;
                     if(c->scissor.set){
                         auto& z=c->scissor.value;
                         if(tile){
@@ -1932,12 +2813,69 @@ static int sf_build_eye(const void* in, const void* viewPtr, int firstBatch,
     return 1;
 }
 
+// The HUD stays on the original sheet, with two edge notches. Change the
+// sub-rect's pivot and width together so glyphs never reflow or change size.
+struct SlateTiles {
+    static constexpr int capacity=sfTileLimit;
+    Tile part[capacity]={};
+    int count=0;
+    void make(const UiLayout& ui,float aspect,bool detached=false){
+        count=0;
+        bool crop=ui.palmOnly && !detached;
+        // The split assumes panel 3 is the upright page. An already flat
+        // layout is complete and must not be expanded a second time.
+        if(ui.skill || ui.panels[3].flat() || (!crop && !ui.panels[0].flat() && !ui.panels[1].flat() && !ui.panels[2].flat() && !ui.panels[4].flat())){
+            for(auto s:ui.panels)if(s.active())part[count++]=s;
+            return;
+        }
+        auto main=ui.panels[3];
+        auto emit=[&](float l,float t,float r,float b){
+            if(t>=b || l>=r)return;
+            part[count++]={l,t,r,b,main.x+(l+r-1)*main.width*.5f,
+                main.y+(1-t-b)*main.width*.5f/aspect,main.z,main.width*(r-l),0};
+        };
+        auto strip=[&](float l,float t,float r,float b){
+            const auto& key=ui.panels[0];
+            if(!key.flat() || r<=key.l || t>=key.b || b<=key.t){emit(l,t,r,b);return;}
+            emit(l,t,r,fminf(b,key.t));
+            emit(l,fmaxf(t,key.t),key.l,fminf(b,key.b));
+            emit(l,fmaxf(t,key.b),r,b);
+        };
+        float next=0;
+        for(int i:{2,1}){
+            auto s=ui.panels[i];
+            if(!s.flat())continue;
+            strip(0,next,1,s.t);
+            strip(i==1?s.r:0,s.t,i==1?1:s.l,s.b);
+            next=s.b;
+        }
+        if(ui.panels[4].flat() && ui.standaloneBack && !ui.palmOnly && !ui.palmDuel){
+            // Back sits below the two readouts. Cut only its own source
+            // rectangle, leaving the other rows of the HUD intact.
+            auto& back=ui.panels[4];
+            strip(0,next,1,back.t);
+            strip(0,back.t,back.l,back.b);
+            strip(0,back.b,1,1);
+        }else if(ui.panels[4].flat()){
+            strip(0,next,1,.526f);
+        }else if(crop){
+            // Retain the hand-check button (bottom .5241), the bonus and
+            // its help icon. The native nav widgets still service grip taps.
+            float cut=fmaxf(next,.526f);
+            strip(0,next,1,cut);
+            strip(.275f,cut,.688f,1);
+        }else strip(0,next,1,1);
+        for(auto s:ui.panels)if(s.flat())part[count++]=s;
+    }
+};
+
 static void detour_SlatePass(void* gb, const void* policy, const void* inputs,
                              const void* batchView, int firstBatch, TIntervalI32 layerRange)
 {
     if (!g_origSlatePass)
         return;
 
+    const SF_View* nativeView=(const SF_View*)batchView;
     long n = InterlockedIncrement(&g_slateCalls);
     const BYTE* in = (const BYTE*)inputs;
 
@@ -1963,6 +2901,41 @@ static void detour_SlatePass(void* gb, const void* policy, const void* inputs,
     }
 
     read_dup_experiments();
+
+    auto room=active_room();
+    if(in && room && g_stereoOn && !storyScreen((ScreenKind)room->screen)){
+        if((room->screen==Match || room->screen==PlayerAnimation) && GetTickCount64()<g_drinkUntil.load()){
+            AcquireSRWLockShared(&g_choiceLock);
+            const auto ink=g_choiceInk;
+            ReleaseSRWLockShared(&g_choiceLock);
+            int filtered=0;
+            for(unsigned j=0;j<ink.playerCount && firstBatch>=0;++j)
+                filtered+=sf_remove_frame(batchView,firstBatch,ink.player[j]);
+            if(filtered){
+                static ULONGLONG previous=0;
+                if(GetTickCount64()-previous>450){
+                    previous=GetTickCount64();logf("[drink] removed %d native player batches",filtered);
+                }
+                if(firstBatch<0)return;
+            }
+        }
+        int removed=sf_remove_frame(batchView,firstBatch,g_frameTexture.load());
+        if(removed){
+            static LONG previous=-1;
+            const LONG screen=room->screen;
+            if(InterlockedExchange(&previous,screen)!=screen)
+                logf("[frame] suppressed=%d screen=%ld skill=%ld",removed,screen,g_skill);
+            if(firstBatch<0)return;
+        }
+    }
+
+    bool maskChoiceHandled=false,maskChoiceDetached=false;
+    slate_mask::Plan maskPlan{};
+    if(in && room && g_stereoOn && (room->screen==Normal || room->screen==Match || room->screen==PlayerAnimation)){
+        if(sf_prepare_hand_mask(batchView,firstBatch,GetTickCount64(),
+                               maskChoiceHandled,maskChoiceDetached,maskPlan) &&
+           firstBatch<0)return;
+    }
 
     if (g_dupOnce)                    // experiment: no duplication at all
     {
@@ -2025,7 +2998,6 @@ static void detour_SlatePass(void* gb, const void* policy, const void* inputs,
     static LONG lastCenter=-1;
     PvrAppliedPose pose={};
     bool film=g_film!=0;
-    auto room=active_room();
     LONG serial=room?room->center:0;
     if(film || serial!=lastCenter) {panel.valid=false;lastCenter=serial;}
     bool spatial=!film && g_hudDepthM>.05 && g_ap && pvr_ap_read(g_ap,&pose) &&
@@ -2059,15 +3031,162 @@ static void detour_SlatePass(void* gb, const void* policy, const void* inputs,
     else if(previousTick && uiNow>=previousTick && uiNow-previousTick<250)ui=previousUI;
     else previousTick=0;
     const bool matchFrame=previousTick!=0;
+    sf_dialogue::Plan speech;
+    // WB_Choise can keep painting the large hands and bonus after Slate has
+    // already removed the buttons. Keep the last genuine pair through exit.
+    static ULONGLONG lastChoice=0,withdraw=0;
+    static DWORD choiceIds[2]={};
+    static LONG choiceCenter=-1;
+    if(!playingUI || choiceCenter!=serial || film || (matchFrame &&
+       (ui.checkPage || ui.story || ui.itemPage || ui.coveredChoice || ui.exploring ||
+        ui.palmDuel || ui.cardPage || ui.skill))){
+        lastChoice=withdraw=0;choiceCenter=serial;
+    }else{
+        if(matchFrame && ui.palmOnly && ui.choice[0] && ui.choice[1]){
+            choiceIds[0]=ui.choice[0];choiceIds[1]=ui.choice[1];lastChoice=uiNow;
+        }
+        auto bus=touchBus(room);
+        DWORD tap=bus->tapId & 0xffffff;
+        auto when=bus->tapTime;
+        if(lastChoice && uiNow-lastChoice<1450 && uiNow-when<1450 &&
+           tap && (tap==choiceIds[0] || tap==choiceIds[1]))withdraw=when;
+        bool closing=lastChoice && uiNow-lastChoice<740 && (!matchFrame ||
+            (!ui.palmOnly && !ui.choice[0] && !ui.choice[1] && (ui.count<=1 || (withdraw && uiNow-withdraw<2100))));
+        if(closing){
+            if(bus->layoutTime){
+                InterlockedIncrement(&bus->layoutSeq);
+                bus->layoutTime=0;
+                InterlockedIncrement(&bus->layoutSeq);
+            }
+            return;
+        }
+    }
+    const bool useHands=sf_use_hands();
+    if(useHands && playingUI && !ui.palmOnly && !ui.palmDuel && !ui.coveredChoice &&
+       !ui.story && !ui.exploring && !ui.itemPage && !ui.checkPage && !ui.skill &&
+       !ui.choice[0] && !ui.choice[1] && ui.count<=1 &&
+       sf_pending_hands(batchView,firstBatch))return;
+    // No full HUD fallback during skill fades or lost tracking.
+    if(!film && g_skill && (!matchFrame || !ui.skill))return;
     if(matchFrame){
         if(ui.battle){
             touchBus(room)->offset(serial,shift,&angles);
             anchor.center=home.center+shift;
             anchor.orient(atan2f(-home.right.z,home.right.x)+angles.yaw,angles.pitch);
         }
-        fit_panels(ui,(const SF_View*)batchView,firstBatch,viewportW,viewportH);
+        const int menuPage=vrPageAt(room)->read(DWORD(uiNow));
+        if(menuPage<2 && ui.dialogueBottom>0 && !ui.skill && !ui.itemPage && !ui.checkPage && !ui.story){
+            const int removed=sf_dialogue::filter(nativeView,batchView,firstBatch,layerRange,viewportW,viewportH,speech,ui);
+            // Record structural evidence only. Never log dialogue content.
+            static ULONGLONG lastSpeechLog=0,lastCollapseLog=0;
+            static int lastSpeechState=-1;
+            int state=speech.verified?(speech.count?2:1):0;
+            if((removed && uiNow-lastCollapseLog>1200) ||
+               (state!=lastSpeechState && uiNow-lastSpeechLog>3000)){
+                lastSpeechLog=uiNow;lastSpeechState=state;
+                if(removed)lastCollapseLog=uiNow;
+                logf("[dialogue] geometry=%d runs=%d collapsed=%d screen=%ld",
+                    speech.verified,speech.count,removed,room->screen);
+            }
+        }
+        if(menuPage<2)
+            fit_panels(ui,(const SF_View*)batchView,firstBatch,viewportW,viewportH);
         hold.apply(ui,uiNow);
+        if(ui.battle || ui.skill){
+            auto seat=seatHome();
+            if(seat.valid)ui.onFelt(anchor,seat);
+        }
     }
+    // Only the live Heaven/Hell flip is replaced by a tracked coin. Leave
+    // the opening toss, world-space widgets and inactive sessions untouched.
+    auto flip=room?coinBus(room):nullptr;
+    auto nativeFlip=flip?flip->widget:0;
+    bool palmFlip=spatial && flip && flip->pendingCard && DWORD(uiNow-flip->pendingCard)<180 &&
+                  CoinBus::phase(nativeFlip) && CoinBus::fresh(nativeFlip,uiNow);
+    SlateTiles surfaces;
+    SF_PalmLayers palmLayers={};
+    const SF_PalmLayers* isolated=nullptr;
+    if(palmFlip){
+        if(matchFrame)for(auto tile:ui.panels)if(tile.flat())surfaces.part[surfaces.count++]=tile;
+        if(!surfaces.count){
+            auto bus=touchBus(room);
+            InterlockedIncrement(&bus->layoutSeq);
+            bus->layoutTime=0;
+            InterlockedIncrement(&bus->layoutSeq);
+            return;
+        }
+        // The native coin flipbook/result can live in a different widget than
+        // the hand art. Once the tracked coin owns play, keep only the status
+        // and description groups plus the flat balance and round readouts.
+        if(!isolated && maskPlan.stripCoin){
+            AcquireSRWLockShared(&g_choiceLock);
+            auto ink=g_choiceInk;
+            ReleaseSRWLockShared(&g_choiceLock);
+            if(palmLayers.read(batchView,firstBatch,ink,true)){
+                palmLayers.isolateCoin=true;
+                palmLayers.strict=true;
+                isolated=&palmLayers;
+            }
+        }
+    }else if(matchFrame){
+        bool detached=maskChoiceHandled ? maskChoiceDetached : false;
+        if(ui.palmOnly || ui.palmDuel || ui.coveredChoice){
+            AcquireSRWLockShared(&g_choiceLock);
+            auto ink=g_choiceInk;
+            ReleaseSRWLockShared(&g_choiceLock);
+            if(!maskChoiceHandled)
+                detached=sf_remove_choices(batchView,firstBatch,ink,ui.palmDuel);
+            if((ui.palmDuel || ui.palmOnly) && (ui.panels[4].flat() || ui.palmDuel) &&
+               palmLayers.read(batchView,firstBatch,ink,ui.palmDuel)){
+                palmLayers.strict=maskPlan.active;
+                palmLayers.discard=maskPlan.stripDiscardInfo;
+                // The seat can be unavailable for a few frames on entry.
+                // Hide legacy cards immediately, keeping all other art at
+                // its original location until the corresponding tile exists.
+                if(!ui.panels[4].flat() || !ui.panels[0].flat())
+                    for(auto& grp:palmLayers.group)
+                        if((grp==SF_PalmLayers::Check && !ui.panels[0].flat()) ||
+                           (grp==SF_PalmLayers::Info && !ui.panels[4].flat() && !ui.palmDuel))grp=SF_PalmLayers::Hud;
+                isolated=&palmLayers;
+            }
+            static LONG last=-1;
+            LONG state=LONG(detached) | (ui.palmDuel<<1) | (palmLayers.info<<2) |
+                       (palmLayers.check<<3) | (ui.panels[4].flat()<<4) | (palmLayers.cardsHidden<<5);
+            if(InterlockedExchange(&last,state)!=state)
+                logf("[palms] detached=%d sources=%u cost=%d duel=%u cardsHidden=%u info=%d check=%d felt=%d backgrounds=%u readouts=%u balance=%d round=%d",
+                     int(detached),ink.n,ui.palmOptions().fee[0],ui.palmDuel,palmLayers.cardsHidden,
+                     int(palmLayers.info),int(palmLayers.check),int(ui.panels[4].flat()),
+                     ink.infoCount,palmLayers.readouts,int(ui.panels[1].flat()),int(ui.panels[2].flat()));
+            if(firstBatch<0)return;
+        }
+        if(ui.palmOnly && !detached && withdraw && uiNow-withdraw<1450)return;
+        surfaces.make(ui,(float)aspect,detached);
+    }
+    if(!isolated && useHands && matchFrame && ui.battle && !ui.checkPage &&
+       !ui.story && !ui.itemPage && !ui.exploring && !ui.skill){
+        AcquireSRWLockShared(&g_choiceLock);
+        auto ink=g_choiceInk;
+        ReleaseSRWLockShared(&g_choiceLock);
+        if(ink.wallet){
+            palmLayers.walletOnly=true;
+            if(palmLayers.read(batchView,firstBatch,ink,false))isolated=&palmLayers;
+        }
+    }
+    // Several notched HUD pieces share the same projection. Their screen
+    // scissors overlap under roll. Give verified speech a single continuous
+    // surface, in the original HUD pose, rather than replaying it into every
+    // rectangle and every readout. Coins and menus keep their own isolation.
+    int speechTile=-1;
+    if(!palmFlip && speech.count && surfaces.count>1 && surfaces.count<SlateTiles::capacity){
+        const auto& main=ui.panels[3];
+        if(main.active() && !main.flat() && !main.l && !main.t && main.r==1 && main.b==1){
+            speechTile=surfaces.count;
+            surfaces.part[surfaces.count++]=main;
+        }
+    }
+    RoomBoard previewPlane={};
+    if(matchFrame && ui.palmDuel && ui.panels[4].flat() && isolated)
+        cardPreview(room)->plane(previewPlane,ui.raised,uiNow,serial,ui.panels[4],float(aspect),pose.q,pose.p);
     float cx_eyes[2] = { 0.0f, 0.0f };
     float sx_eyes[2] = { 0.5f, 0.5f };
 
@@ -2156,29 +3275,40 @@ static void detour_SlatePass(void* gb, const void* policy, const void* inputs,
             memcpy(copy,in,SPI_SIZE);
             for(int i=0;i<16;i+=4) m[i]=.5f*m[i]+eyeCenterSbs*m[i+3];
         } else if(spatial) {
-            void *passes[tileCount]={},*lists[tileCount]={};
-            int starts[tileCount]={};
+            void *passes[SlateTiles::capacity]={},*lists[SlateTiles::capacity]={};
+            int starts[SlateTiles::capacity]={};
             bool split=matchFrame;
-            for(int j=0;split && j<tileCount;j++){
-                if(!ui.panels[j].active())continue;
-                auto region=ui.panels[j].plane(anchor,(float)aspect);
+            for(int j=0;split && j<surfaces.count;j++){
+                auto& piece=surfaces.part[j];
+                const bool description=ui.palmDuel && piece.flat() && piece.l==ui.panels[4].l && piece.t==ui.panels[4].t;
+                if(description && !previewPlane.valid)continue;
+                auto region=description?previewPlane:piece.plane(anchor,(float)aspect);
                 board.setup(region,pose.q,pose.p,e,eyeX_e,eyeY_e,g_ipdSrc==1?g_eye[e][2]:0,
                            m00_e,m11_e,m20_e,m21_e);
                 memcpy(copy,in,SPI_SIZE);
-                ui.panels[j].project(board,m);
+                piece.project(board,m);
+                const auto surface=description ? SF_PalmLayers::Info :
+                    ui.palmOnly && piece.flat() && piece.l==ui.panels[4].l && piece.t==ui.panels[4].t ? SF_PalmLayers::Challenge :
+                    piece.flat() && piece.l==ui.panels[0].l && piece.t==ui.panels[0].t ? SF_PalmLayers::Check :
+                    piece.flat() && piece.l==ui.panels[1].l && piece.t==ui.panels[1].t ? SF_PalmLayers::Wallet :
+                    piece.flat() && piece.l==ui.panels[2].l && piece.t==ui.panels[2].t ? SF_PalmLayers::Counter : SF_PalmLayers::Hud;
                 split=sf_build_eye(copy,batchView,firstBatch,0,0,0,0,(int)fullW,(int)fullH,
-                    e,&passes[j],&lists[j],&board,&ui.panels[j],&starts[j])!=0;
+                    e,&passes[j],&lists[j],&board,&piece,&starts[j],ui.skill!=0,isolated,surface,
+                    speechTile>=0?&speech:nullptr,j==speechTile)!=0;
                 if(passes[j])visibleEye[e]=true;
             }
             visibleEye[e]=visibleEye[e] && split;
             if(room && e==1){
                 auto bus=touchBus(room);
-                const bool interactive=fresh && visibleEye[0] && visibleEye[1];
+                const bool interactive=fresh && !palmFlip && ((visibleEye[0] && visibleEye[1]) ||
+                    (anchor.valid && ui.battle && (ui.palmOnly || ui.palmDuel)));
                 InterlockedIncrement(&bus->layoutSeq);
                 if(interactive){
                     auto shown=shownUI(room);
                     if(!bus->layoutTime || bus->aspect!=(float)aspect ||
                        memcmp(&bus->anchor,&anchor,sizeof(anchor)) ||
+                       shown->layout.checkPage!=ui.checkPage || shown->layout.palmOnly!=ui.palmOnly ||
+                       shown->layout.palmDuel!=ui.palmDuel ||
                        memcmp(shown->layout.panels,ui.panels,sizeof(ui.panels)))++bus->geometry;
                     shown->send(ui,GetTickCount64());
                 }
@@ -2186,13 +3316,14 @@ static void detour_SlatePass(void* gb, const void* policy, const void* inputs,
                 bus->layoutTime=interactive?GetTickCount64():0;
                 InterlockedIncrement(&bus->layoutSeq);
             }
+            if((ui.skill || palmFlip || ui.palmOnly || ui.palmDuel) && !split)continue;
             if(split){
                 sx_eyes[e]=sx_scale;
                 static LONG reported=0;
                 int panels=ui.activeCount();
                 if(InterlockedExchange(&reported,panels)!=panels)
                     logf("[board] %d panels, dialogue boundary %.3f",panels,ui.panels[0].b);
-                for(int j=0;j<tileCount;j++)
+                for(int j=0;j<surfaces.count;j++)
                     if(passes[j])g_origSlatePass(gb,policy,passes[j],lists[j],starts[j],layerRange);
                 continue;
             }
@@ -2476,6 +3607,7 @@ static DWORD WINAPI init_thread(LPVOID)
     g_build=verifiedBuild((BYTE*)g_base);
     if(!g_build){logf("[compat] unsupported executable or modified interfaces, stereo disabled");return 0;}
     logf("[compat] verified Steam build %lu",g_build->steam);
+    logf("[vr] native UMG controller profile support=%d",NativePrompts::adapter.init((BYTE*)g_base,g_build->steam));
     g_gengineSlot = (void**)((BYTE*)g_base + g_build->engine);
     logf("GEngine slot = %p (rva 0x%X)", g_gengineSlot, g_build->engine);
 

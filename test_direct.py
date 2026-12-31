@@ -51,4 +51,49 @@ def test_direct():
         struct.pack_into('<I',buf,p.OFF_PAD+4,3)
         assert p.read_input(base) is None
         print('PASS 20 controls, two hands across four profiles, movement, both triggers, A/B, D-pad, held keys, timeout and incomplete writes')
-if __name__=='__main__':test_direct()
+def test_held_menu():
+    # Pump real input frames through the helper, including ConfirmButton,
+    # cup_assist and keyboard edge generation. Never send OS input/events.
+    for mode in ("A","right","left","quick tap"):
+        with tempfile.TemporaryDirectory() as tmp:
+            flag=Path(tmp,"pad_on")
+            flag.touch()
+            Path(tmp,"buttons_only").touch()
+            buf=ctypes.create_string_buffer(4096)
+            base=ctypes.addressof(buf)
+            clock=[100.]
+            events=[]
+            user=Mock()
+            user.GetForegroundWindow.return_value=42
+            frames=[(True,True),(False,mode!="quick tap"),(True,mode!="quick tap"),
+                    (True,False),(True,False),(True,False),(True,False),(True,False),
+                    (True,True),(True,False),(False,False),(False,True),(True,True)]
+            def poll(_):
+                clock[0]+=.025
+                if not frames:
+                    flag.unlink()
+                    return
+                world,held=frames.pop(0)
+                left=float(held and mode=="left")
+                right=float(held and mode=="right")
+                buttons=int(held and not (left or right))
+                struct.pack_into("<III",buf,p.OFF_WORLD,p.MAGIC_WORLD,0,int(world))
+                struct.pack_into("<II6fIf",buf,p.OFF_PAD,p.MAGIC_PAD,100-len(frames)*2,
+                                 0,0,0,0,left,right,buttons,0)
+            def key(vk,sc,d):
+                events.append((len(frames),vk,d))
+                return True
+            with patch.multiple(p,ROOT=tmp,_user32=user,open_section=lambda:(1,base),
+                    _game_window=lambda:42,_force_foreground=lambda _:None,log=lambda *a:None,
+                    _key=key,_menu_enter=Mock()),patch.object(desktop_view,"Desktop",
+                    return_value=Mock(poll=poll)),patch.object(cup_assist,"win32event",Mock()),\
+                    patch.object(p.time,"monotonic",side_effect=lambda:clock[0]),patch.object(p.time,"sleep"):
+                p.main()
+                assert p._menu_enter.call_count==1
+            assert events==[(12,32,True),(11,32,False),(4,32,True),(2,32,False)],(mode,events)
+            assert not any(p._key_state.values())
+    print("PASS real helper A, each trigger, short hold pulse and menu press isolation")
+
+if __name__=='__main__':
+    test_direct()
+    test_held_menu()

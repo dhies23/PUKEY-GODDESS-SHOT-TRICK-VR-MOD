@@ -11,9 +11,15 @@
 #include "white_gloves.h"
 #include "test_tailor.h"
 #include "test_cards.h"
+#include "test_desk_hits.h"
+#include "test_coin_native.h"
+#include "test_native_prompts.h"
 
 int main(int argc,char** argv){
     SetErrorMode(SEM_NOGPFAULTERRORBOX);
+    testDeskHits();
+    testNativeCoin();
+    testNativePrompts();
     bool live=argc>1 && !strcmp(argv[1],"--live");
     bool preview=argc>1;
     FingerPacket steam={};
@@ -155,13 +161,21 @@ int main(int argc,char** argv){
     buttonSlate[0x31]=0x11;
     collectControl(widget,observed,0,3840,2160,WidgetRole::Dialogue);
     assert(observed.count==1 && fabsf(observed.dialogueBottom-160.f/2160)<1e-6f);
+    // Subtitles are deliberately HitTestInvisible, including their parent.
+    buttonSlate[0x31]=screen[0x31]=1;
+    observed.dialogueBottom=0;
+    collectControl(widget,observed,0,3840,2160,WidgetRole::Dialogue);
+    assert(fabsf(observed.dialogueBottom-160.f/2160)<1e-6f);
+    screen[0x31]=2;observed.dialogueBottom=0;
+    collectControl(widget,observed,0,3840,2160,WidgetRole::Dialogue);
+    assert(!observed.dialogueBottom);
     buttonSlate[0x31]=0x19;
     screen[0x31]=2;
     collectControl(widget,observed,25,3840,2160);
     assert(observed.count==1);
     puts("PASS visible and collapsed Slate controls");
     {
-        BYTE pool[256]={},owner[512]={},container[512]={},slot[64]={},outer[64]={},cls[64]={};
+        BYTE pool[512]={},owner[512]={},container[512]={},slot[64]={},outer[64]={},cls[64]={};
         BYTE* blocks[]={pool};
         auto setName=[&](BYTE* o,DWORD id,const char* s){
             *(DWORD*)(o+24)=id;
@@ -236,7 +250,7 @@ int main(int argc,char** argv){
         buttonSlate[0x31]=labelSlate[0x31]=1;
         *(float*)(buttonSlate+0x11c)=1;
         GameBuild fixture={};fixture.names=32;
-        BYTE fakeBase[128]={},chunk[24]={};BYTE* chunks[]={chunk};
+        BYTE fakeBase[128]={},chunk[24*3]={};BYTE* chunks[]={chunk};
         *(BYTE***)fakeBase=chunks;*(int*)(fakeBase+8)=1;
         *(BYTE**)(fakeBase+32)=pool;*(BYTE**)(chunk+8)=label;
         UiLayout fallback={};
@@ -249,6 +263,29 @@ int main(int argc,char** argv){
         screen[0x31]=0x11;scanScreens(fakeBase,fixture,&fallback,3840,2160);
         assert(fallback.count==1 && fallback.choice[1]==1 && fallback.hit(.907f,.804f));
         puts("PASS scanScreens right label without nav, dimmed label and hidden viewport");
+        BYTE popup[512]={},popupClass[64]={},paint[512]={},ok[512]={},okClass[64]={},okPaint[512]={},okSlot[64]={};
+        memcpy(popup,owner,512);memcpy(ok,widget,512);
+        *(BYTE**)(popup+16)=popupClass;*(BYTE**)(popup+0xf8)=*(BYTE**)(popup+0x118)=paint;
+        paint[0x31]=0x11;*(float*)(paint+0x11c)=1;
+        setName(okClass,180,"UINavButtonBase");setName(ok,200,"NavButton");
+        *(BYTE**)(ok+16)=okClass;*(BYTE**)(ok+0xf8)=okPaint;*(BYTE**)(ok+0x30)=okSlot;
+        *(BYTE**)(okSlot+0x30)=ok;*(BYTE**)(okSlot+0x28)=popup;
+        *(float*)(okPaint+0x11c)=1;okPaint[0x31]=0x19;
+        *(float*)(okPaint+0x90)=240;*(float*)(okPaint+0x94)=100;
+        *(float*)(okPaint+0xac)=*(float*)(okPaint+0xb8)=2;
+        *(float*)(okPaint+0xbc)=1680;*(float*)(okPaint+0xc0)=1340;
+        *(BYTE**)(chunk+32)=popup;*(BYTE**)(chunk+56)=ok;*(int*)(fakeBase+8)=3;
+        for(auto dialog:{"WB_TutorialDialog_C","WB_MainGame_FamTrickHelpDialog_C"}){
+            setName(popupClass,140,dialog);
+            for(int i=0;i<10;i++){
+                UiLayout opened={},closed={};
+                paint[0x31]=0x11;scanScreens(fakeBase,fixture,&opened,3840,2160);
+                assert(opened.count==1 && !opened.choice[1] && !opened.hit(.907f,.804f) && opened.hit(.511f,.673f)->id==3);
+                paint[0x31]=2;scanScreens(fakeBase,fixture,&closed,3840,2160);
+                assert(closed.count==1 && closed.choice[1]==1 && closed.hit(.907f,.804f) && !closed.hit(.511f,.673f));
+            }
+        }
+        puts("PASS 20 help dialog cycles: OK remains interactive, underlying hand hidden then restored");
         widget[0xd9]=0x20;*(BYTE**)(widget+0x30)=nullptr;
         *(float*)(buttonSlate+0x11c)=1;
         puts("PASS WB_Choise live parent chain, left/right, clipped tall area, rotation, hidden and unrelated controls at 1080p/2160p");
@@ -332,7 +369,7 @@ int main(int argc,char** argv){
     BYTE* base=(BYTE*)VirtualAlloc(nullptr,0x8b00000,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
     assert(base);
     for(const auto& build:gameBuilds){
-    BYTE entry[64]={},obj[512]={},cls[64]={},slate[512]={},refs[16]={},chunk[24]={};
+    BYTE entry[64]={},obj[512]={},cls[64]={},slate[512]={},refs[16]={},chunk[24*6]={};
     BYTE* chunks[]={chunk};
     *(BYTE***)(base+build.objects)=chunks; *(int*)(base+build.objects+8)=1;
     *(BYTE**)(chunk+8)=obj; *(BYTE**)(obj+16)=cls; *(BYTE**)(base+build.names)=entry;
@@ -353,7 +390,7 @@ int main(int argc,char** argv){
     assert(scanScreens(base,build)==Normal);
     *(unsigned short*)entry=20<<6;memcpy(entry+2,"WB_PlayerAnimation_C",20);
     assert(!useTheatre(scanScreens(base,build)));
-    BYTE slots[3*56]={},glass[32]={};
+    BYTE slots[3*56]={},glass[0x310]={};
     *(BYTE**)obj=base+build.selector;
     *(BYTE**)(base+build.selectorClass)=cls;
     *(BYTE**)(obj+0x68)=slots;
@@ -371,6 +408,66 @@ int main(int argc,char** argv){
     assert(sample.count==1 && sample.mode==0 && sample.selected==71);
     obj[0xd0]=1;assert(sampleSelector(base,build,idx).mode==1);
     obj[0xfa]=0;assert(!sampleSelector(base,build,idx).count);
+    // Replay a new selection with the first glass still registered but taken.
+    BYTE pc[0x600]={},component[0xc0]={},second[0x310]={},key[64]={};
+    *(int*)(base+build.objects+8)=6;
+    auto install=[&](int slot,BYTE* ptr){
+        *(DWORD*)(ptr+12)=slot;
+        *(BYTE**)(chunk+24*slot+8)=ptr;
+        *(DWORD*)(chunk+24*slot+16)=1001+slot;
+    };
+    install(1,pc);install(2,component);install(3,glass);install(4,second);install(5,key);
+    *(DWORD*)(pc+0x5a0)=2;*(DWORD*)(pc+0x5a4)=1003;pc[0x54c]=8;
+    *(BYTE**)(component+0xa8)=second;
+    CursorOwner controller={};controller.observe(base,build,pc);
+    auto cursor=[&](){return controller.actor(base,build);};
+    assert(cursor()==second);
+    pc[0x54c]=0;assert(!cursor());pc[0x54c]=8;
+    ++*(DWORD*)(pc+0x5a4);assert(!cursor());--*(DWORD*)(pc+0x5a4);
+    chunk[2*24+7]=0x10;assert(!cursor());chunk[2*24+7]=0;
+    ++*(DWORD*)(chunk+24+16);assert(!cursor());--*(DWORD*)(chunk+24+16);
+    *(BYTE**)second=base+build.glass;*(BYTE**)(glass+0x2f0)=pc;
+    {
+        TouchBus input={};LiftRequest request={};
+        auto check=[&](){return readGlassReceipt(base,build,&request,1530);};
+        assert(!check().serial);
+        request.send(4,1500,900,input,RayGlass);
+        assert(check().serial==request.seq && check().taken);
+        request.send(5,1510,900,input,RayGlass);
+        assert(check().serial==request.seq && !check().taken);
+        GlassMailbox response={};
+        response.send({},1530,check());
+        assert(!response.value.count && response.receipt.serial==request.seq && !response.receipt.taken);
+        ++request.seq;assert(!check().serial);++request.seq;
+        chunk[4*24+7]=0x10;assert(!check().serial);chunk[4*24+7]=0;
+        assert(!readGlassReceipt(base,build,&request,11511).serial);
+        request.send(6,1520,900,input,RayGlass);assert(!check().serial);
+        request.send(4,1520,900,input,RayPickup);assert(!check().serial);
+        puts("PASS native selection receipt distinguishes taken, eligible, inactive, stale, invalid and pickup");
+    }
+    obj[0xfa]=1;obj[0xd0]=0;obj[0x78]=5;
+    *(BYTE**)slots=second;*(BYTE**)(obj+0xb8)=nullptr;
+    assert(!sampleSelector(base,build,idx).selected);
+    auto next=sampleSelector(base,build,idx,cursor());
+    assert(next.ray()==RayGlass && next.count==1 && next.selected==5 && next.componentHit);
+    *(BYTE**)(obj+0xb8)=glass;assert(!sampleSelector(base,build,idx,glass).selected);
+    obj[0xd0]=1;assert(!sampleSelector(base,build,idx,cursor()).selected);obj[0xd0]=0;
+    GlassMailbox bus={};bus.send(sample,1500);bus.send({},1700);bus.send(next,1730);
+    assert(bus.since==1730);bus.send(next,1750);assert(bus.since==1730);
+    puts("PASS second glass via live clickable primitive, first excluded, recycled slots, 30ms reopen");
+    *(BYTE**)(key+16)=cls;*(BYTE**)slots=key;*(BYTE**)(component+0xa8)=key;
+    for(auto name:{"BP_EVE110_Key_Gold_C","BP_EVE110_Key_Silver_C","BP_EVE_GoddessFragment_C","BP_InteractObjectReward_C"}){
+        *(WORD*)entry=WORD(strlen(name)<<6);memcpy(entry+2,name,strlen(name));
+        auto drop=sampleSelector(base,build,idx,cursor());
+        if(!strcmp(name,"BP_InteractObjectReward_C")){assert(!drop.count);continue;}
+        assert(drop.ray()==RayPickup && drop.count==1 && drop.selected==6);
+        *(BYTE**)(glass+0x2f0)=nullptr;assert(!sampleSelector(base,build,idx,cursor()).count);
+        *(BYTE**)(glass+0x2f0)=pc;
+        key[8]=16;assert(!sampleSelector(base,build,idx,cursor()).count);key[8]=0;
+        obj[0xfa]=0;assert(!sampleSelector(base,build,idx,cursor()).count);obj[0xfa]=1;
+    }
+    *(BYTE**)slots=nullptr;
+    puts("PASS registered gold/silver key and goddess fragment only, no scenery, mixed or inactive pickup");
     obj[0xfa]=1;obj[0x78]=3;assert(!sampleSelector(base,build,idx).count);
     obj[0x78]=4;obj[8]=16;assert(!sampleSelector(base,build,idx).count);
     obj[8]=0;*(BYTE**)obj=nullptr;assert(!sampleSelector(base,build,idx).count);

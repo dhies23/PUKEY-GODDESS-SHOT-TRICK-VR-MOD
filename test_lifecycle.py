@@ -19,10 +19,36 @@ def run():
         for n in ['PukeVRInput.exe','PukeVR.exe']:shutil.copy2(Path('build/dist')/n,root/n)
         shutil.copy2('build/PukeVRHands072.exe',root/'build')
         shutil.copytree('frame_input',root/'frame_input')
+        shutil.copytree('fam',root/'fam')
+        shutil.copytree('active',root/'active')
+        shutil.copytree('prompts',root/'prompts')
         subprocess.run([str(root/'PukeVRInput.exe'),'--check-runtime'],check=True,timeout=15)
         subprocess.run([str(root/'PukeVR.exe'),'--check-paths'],check=True,timeout=15)
         info=json.loads((root/'path_check.json').read_text(encoding='utf-8'))
         assert info['steam_build'] in (27263398,27430232)
+        assert info['fam_compatible'] == (info['steam_build']==27430232), info
+        if info['fam_compatible']:
+            from fam_session import FamSession, GAME
+            origin=FamSession(info['game'],root,print)
+            scratch=FamSession(root/'scratch/Binaries/Win64/test.exe',root,print)
+            scratch.paks.mkdir(parents=True)
+            shutil.copy2(origin.paks/GAME,scratch.paks/GAME)
+            assert info['fam_enabled'] == (not (root/'fam/disabled').exists())
+            if not info['fam_enabled']:
+                assert not scratch.mount(info['steam_build']) and not scratch.mods.exists()
+                (root/'fam/disabled').unlink()  # exercise the launcher's optional character toggle in the sandbox
+            from fam_session import TableSession, PromptSession
+            test_game=root/'scratch/Binaries/Win64/test.exe'
+            active=TableSession(test_game,root,print)
+            prompt=PromptSession(test_game,root,print)
+            assert active.mount(info['steam_build'])
+            assert prompt.mount(info['steam_build'])
+            assert scratch.mount(info['steam_build'])
+            assert all((session.mods/session.files[0]).is_file() for session in (scratch,active,prompt))
+            assert scratch.close() and (active.mods/active.files[0]).is_file() and (prompt.mods/prompt.files[0]).is_file()
+            assert prompt.close() and (active.mods/active.files[0]).is_file() and not (prompt.mods/prompt.files[0]).exists()
+            assert active.close() and not scratch.mods.exists()
+            print('PASS real character, table and prompt packs mounted together and removed independently in scratch tree')
         from game_paths import EXE_NAME
         bad=root/EXE_NAME
         bad.write_bytes(b'MZ')
@@ -32,17 +58,31 @@ def run():
         print('PASS packaged launcher identifies build',info['steam_build'],'and rejects invalid image')
         with patch.multiple(boot,ROOT=td,OUT=str(root/'out'),PAD_FLAG=str(root/'pad_on'),MODE_FILE=str(root/'out/mode'),TIMELINE=str(root/'out/timeline')):
             retry=boot.Boot()
-            with patch.object(retry,'_launch_once',return_value=False) as attempt,patch.object(retry._stop,'wait') as wait:
+            with patch.object(retry,'game_pids',return_value=[]),patch.object(retry,'_launch_once',return_value=False) as attempt,patch.object(retry._stop,'wait') as wait:
                 retry.run()
                 assert attempt.call_count==2
                 wait.assert_called_once_with(2.0)
                 assert sum('retrying once' in msg for msg in retry._lines)==1
             cancel=boot.Boot()
-            with patch.object(cancel,'kill_game',side_effect=cancel._stop.set),patch.object(cancel,'write_flags') as flags:
+            def stop_while_checking(strict):
+                cancel._stop.set()
+                return []
+            with patch.object(cancel,'game_pids',side_effect=stop_while_checking),patch.object(cancel,'write_flags') as flags:
                 cancel.run()
                 flags.assert_not_called()
                 assert not cancel._game and not cancel._pre
             print('PASS single retry and shutdown during startup')
+            for lock, running in [(258, []), (0, [1234])]:
+                other=boot.Boot()
+                with patch('win32event.WaitForSingleObject',return_value=lock) if lock else patch.object(other,'game_pids',return_value=running), \
+                     patch.object(other,'_launch_once') as launch, patch.object(other,'clean_flags') as clean, \
+                     patch.object(other,'kill_game') as kill:
+                    other.run()
+                    other.stop()
+                    launch.assert_not_called()
+                    clean.assert_not_called()
+                    kill.assert_not_called()
+            print('PASS duplicate launcher and existing game left untouched')
             with patch.dict(os.environ,PUKEVR_GAME_DIR=str(root)),patch.object(boot.Boot,'kill_game') as kill:
                 invalid=boot.Boot()
                 invalid.run()

@@ -25,9 +25,11 @@ import sys
 import threading
 import time
 from pathlib import Path
+from fam_session import FamSession, PromptSession, TableSession, read_switches, write_switches
 from game_paths import detect_build, discover_game, mod_root, steam_roots, steam_libraries, python_interpreters
 import win32api
 import win32con
+import win32event
 import win32gui
 import win32process
 
@@ -70,7 +72,9 @@ REANCHOR = os.path.join(ROOT, "panel_reanchor")
 TIMELINE = os.path.join(OUT, "boot_timeline.txt")
 
 NO_WINDOW = 0x08000000          # CREATE_NO_WINDOW, so no console flashes up
-VERSION = "0.7.3.2 Universal VR"
+VERSION = "0.7.5.11 Universal VR"
+PROMPTS_ENV = "PUKEVR_PROMPTS_0755"
+PROMPTS_EVENT_PREFIX = r"Local\PukeVR_Prompts_0755_"
 
 
 # ---------------------------------------------------------------------------
@@ -94,8 +98,51 @@ class Boot:
         self._retry_notice = False
         self._next_input_check = 0
         self._cleanup_lock = threading.Lock()
+        self._active = None
+        self._fam = None
+        self._prompt = None
+        self._prompt_events = {}
+        self._prompt_event_lock = threading.Lock()
+        self._owns_session = False
 
     # -- helpers -----------------------------------------------------------
+    def _open_prompt_event(self, pid):
+        with self._prompt_event_lock:
+            if self._stop.is_set():
+                return None
+            if pid in self._prompt_events:
+                return self._prompt_events[pid]
+            name = "%s%d" % (PROMPTS_EVENT_PREFIX, pid)
+            try:
+                handle = win32event.CreateEvent(None, True, True, name)
+            except Exception as error:
+                try:
+                    self.say("  prompt event %s unavailable: %s" % (name, error))
+                except Exception:
+                    pass
+                return None
+            if handle is None:
+                try:
+                    self.say("  prompt event %s unavailable" % name)
+                except Exception:
+                    pass
+                return None
+            self._prompt_events[pid] = handle
+            return handle
+
+    def _close_prompt_events(self):
+        with self._prompt_event_lock:
+            handles = self._prompt_events
+            self._prompt_events = {}
+            for pid, handle in handles.items():
+                try:
+                    handle.Close()
+                except Exception as error:
+                    try:
+                        self.say("  prompt event close failed for pid %d: %s" % (pid, error))
+                    except Exception:
+                        pass
+
     def say(self, msg):
         line = "+%6.1fs  %s" % (time.time() - self.t0, msg)
         self._lines.append(line)
@@ -107,7 +154,7 @@ class Boot:
             pass
         self._say(line)
 
-    def game_pids(self):
+    def game_pids(self, strict=False):
         # pywin32's EnumProcesses raised "(8, 'EnumProcesses', 'not enough memory')" after the
         # desktop (DWM) crash on 2026-12-11.  The exception propagated and, worse, an empty
         # list made the launcher believe the game had exited and tear the session down --
@@ -117,8 +164,12 @@ class Boot:
         try:
             raw = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True,
                                  text=True, errors="replace",
-                                 creationflags=NO_WINDOW).stdout
+                                 creationflags=NO_WINDOW, check=True).stdout
+            if strict and '","' not in raw:
+                raise OSError("无法确认游戏是否已关闭")
         except Exception:
+            if strict:
+                raise
             raw = ""
         for line in raw.splitlines():
             parts = [p.strip('"') for p in line.split('","')]
@@ -389,6 +440,20 @@ class Boot:
 
     # -- the sequence ------------------------------------------------------
     def run(self):
+        # Share the original lock so older character launchers cannot mount in parallel.
+        import win32event
+        guard = win32event.CreateMutex(None, False, r"Local\PukeVR_076_Session")
+        if win32event.WaitForSingleObject(guard, 0) not in (0, 128):
+            self._say("已有 VR 会话运行，未重复启动。")
+            return
+        try:
+            self._run_guarded()
+        finally:
+            with self._cleanup_lock:
+                self._owns_session = False
+                win32event.ReleaseMutex(guard)
+
+    def _run_guarded(self):
         """Try the whole launch twice.
 
         This game starts twice (bootstrap -> real process) and the injected DLLs race on
@@ -399,6 +464,10 @@ class Boot:
         for attempt in (1, 2):
             if self._stop.is_set():
                 return
+            if self.game_pids(strict=True):
+                self.say("游戏正在运行，请先退出游戏再启动 VR。")
+                return
+            self._owns_session = True
             self.say("launch attempt %d" % attempt)
             try:
                 if self._launch_once():
@@ -460,6 +529,7 @@ class Boot:
         self.say("游戏目录 " + GAME_DIR)
         if self._stop.is_set():
             return True
+        self._close_prompt_events()
         self.injected.clear()
         self.t0 = time.time()
         panel = self.panel and self.mode == "sbs"
@@ -471,13 +541,16 @@ class Boot:
             self.say('Steam Build %d' % build.steam)
         allow_override = bool(build and build.steam == 27263398)
         self.say("mode=%s%s" % (self.mode, "  panel" if panel else ""))
-        self.kill_game()
-        if self._stop.wait(1.0):
+        if self._stop.is_set():
             return True
         self.promote_builds()
         self.write_flags(allow_override)
 
         capture_env = os.environ.copy()
+        # The prompt switch belongs only to this launch's game process.
+        capture_env.pop(PROMPTS_ENV, None)
+        game_env = os.environ.copy()
+        game_env.pop(PROMPTS_ENV, None)
         window_panel = panel and not (allow_override and os.path.exists(os.path.join(ROOT, "uipipe_override.txt")))
         if window_panel:
             capture_env["PUKEVR_WINDOW_PANEL"] = "1"
@@ -517,8 +590,32 @@ class Boot:
             if self._pre.poll() is not None:
                 self.say("VR 显示程序已退出，本次未启动游戏。")
                 return False
+            if self.game_pids(strict=True):
+                self.say("游戏已经启动，未重复启动或挂载角色包。")
+                return True
+            prompt_mounted = False
+            if build:
+                self._fam = FamSession(EXE, SELF, self.say)
+                self._fam.mount(build.steam)
+                import ctypes
+                enabled = ctypes.windll.kernel32.GetPrivateProfileIntW(
+                    "table", "Enabled", 1, str(Path(SELF, "frame.ini")))
+                self._active = TableSession(EXE, SELF, self.say)
+                self._active.mount(build.steam, enabled=bool(enabled and panel))
+                self._prompt = PromptSession(EXE, SELF, self.say)
+                try:
+                    prompt_mounted = self._prompt.mount(build.steam)
+                except Exception as error:
+                    self.say(self._prompt.title + "未挂载。 " + str(error))
+                    self._prompt.close()
+                    prompt_mounted = False
+                if prompt_mounted:
+                    game_env[PROMPTS_ENV] = "1"
+            if self._stop.is_set():
+                return True
             self._game = subprocess.Popen(game_argv, cwd=GAME_DIR,
-                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                          env=game_env)
         self.say("game launched" + ("  (%s)" % level if level else ""))
 
         dlls = []
@@ -550,8 +647,13 @@ class Boot:
                 self.injected.add(pid)
                 self.say("game process %d appeared (owns the window)" % pid)
                 time.sleep(0.2)                     # past CRT init, before the first frame
-                for dll in dlls:
-                    self.inject(dll)
+                with self._cleanup_lock:
+                    if self._stop.is_set():
+                        break
+                    if prompt_mounted:
+                        self._open_prompt_event(pid)
+                    for dll in dlls:
+                        self.inject(dll)
 
             wins = self.game_windows()
             if wins:
@@ -619,37 +721,141 @@ class Boot:
         open(REANCHOR, "w").write("1")
         self.say("-> 面板重摆到当前正前方")
 
-    def _close_session(self):
+    def _close_session(self, stopping=False):
         with self._cleanup_lock:
-            self.stop_pad()
-            for proc in (self._pre, self.frame_input):
-                if proc is not None and proc.poll() is None:
-                    try:
-                        if proc is self._pre:
+            try:
+                if stopping and not self._owns_session:
+                    return
+                if self._game is not None:
+                    if self.game_pids():
+                        self.kill_game()
+                    self._game = None
+                if self._fam or self._active or self._prompt:
+                    for _ in range(15):
+                        if not self.game_pids():
+                            break
+                        time.sleep(.1)
+                    else:
+                        self.say("游戏仍在运行，保留会话资源至下次启动。")
+                    if not self.game_pids():
+                        if self._prompt:
+                            self._prompt.close()
+                        if self._active:
+                            self._active.close()
+                        if self._fam:
+                            self._fam.close()
+                    self._prompt = None
+                    self._active = None
+                    self._fam = None
+                self.stop_pad()
+                for proc in (self._pre, self.frame_input):
+                    if proc is not None and proc.poll() is None:
+                        try:
+                            if proc is self._pre:
+                                proc.terminate()
+                            proc.wait(timeout=1)
+                        except subprocess.TimeoutExpired:
                             proc.terminate()
-                        proc.wait(timeout=1)
-                    except subprocess.TimeoutExpired:
-                        proc.terminate()
-                    except OSError:
-                        pass
-            if self._log:
-                self._log.close()
-                self._log = None
-            self.clean_flags()
-            Path(MODE_FILE).unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                if self._log:
+                    self._log.close()
+                    self._log = None
+                self.clean_flags()
+                Path(MODE_FILE).unlink(missing_ok=True)
+            finally:
+                self._close_prompt_events()
 
     def stop(self):
         self._stop.set()
-        self._close_session()
-        if self._game is not None:
-            self.kill_game()
-            self._game = None
-        self.say("stopped")
+        self._close_session(stopping=True)
 
 
 # ---------------------------------------------------------------------------
 # the window
 # ---------------------------------------------------------------------------
+def fam_switch(parent, folder, say):
+    """Legacy one-click helper (fam/disabled); kept for old installs/callers."""
+    import tkinter as tk
+    from tkinter import ttk
+
+    marker = Path(folder, "fam", "disabled")
+    enabled = tk.BooleanVar(parent, value=not marker.exists())
+
+    def toggle():
+        try:
+            if enabled.get():
+                if marker.exists():
+                    if marker.is_symlink() or not marker.is_file() or marker.stat().st_size:
+                        raise ValueError("请先检查 fam/disabled，已保留该文件")
+                    marker.unlink()
+            else:
+                marker.touch(exist_ok=False)
+        except (ValueError, OSError) as error:
+            enabled.set(not marker.exists())
+            say("模型设置未保存：" + str(error))
+            return
+        say("下次启动游戏： " + ("法姆 3D 模型与对局动画" if enabled.get() else "原版角色与对局动画"))
+
+    return ttk.Checkbutton(parent, text="启用法姆 3D 模型", variable=enabled, command=toggle)
+
+
+def fam_switches(parent, folder, say):
+    """Two independent switches, persisted in vr_settings.ini [VR]."""
+    import tkinter as tk
+    from tkinter import ttk
+
+    class Switches(ttk.Frame):
+        def __init__(self):
+            super().__init__(parent)
+            self.root = Path(folder)
+            self.load_error = ""
+            try:
+                explore, match = read_switches(self.root)
+            except (OSError, ValueError) as error:
+                # Do not block the launcher because of a bad settings file; show
+                # the legacy effective state and keep the error for the log pane.
+                legacy = not (self.root / "fam" / "disabled").exists()
+                explore = match = legacy
+                self.load_error = str(error)
+            self.explore = tk.BooleanVar(self, value=explore)
+            self.match = tk.BooleanVar(self, value=match)
+            self.boxes = []
+
+            def changed():
+                want_explore = bool(self.explore.get())
+                want_match = bool(self.match.get())
+                try:
+                    write_switches(self.root, want_explore, want_match)
+                except (OSError, ValueError) as error:
+                    try:
+                        now_explore, now_match = read_switches(self.root)
+                    except (OSError, ValueError):
+                        now = not (self.root / "fam" / "disabled").exists()
+                        now_explore = now_match = now
+                    self.explore.set(now_explore)
+                    self.match.set(now_match)
+                    say("模型设置未保存：" + str(error))
+                    return
+                say("下次启动游戏生效：探索 3D 女主 %s；对局 3D 女主 %s。" %
+                    ("开启" if want_explore else "关闭", "开启" if want_match else "关闭"))
+
+            self.boxes.append(ttk.Checkbutton(
+                self, text="探索 3D 女主（可摸头、击掌）",
+                variable=self.explore, command=changed))
+            self.boxes.append(ttk.Checkbutton(
+                self, text="对局 3D 女主（动作视频）",
+                variable=self.match, command=changed))
+            for box in self.boxes:
+                box.pack(side="left", padx=(0, 14))
+
+        def set_enabled(self, enabled):
+            for box in self.boxes:
+                box.state(["!disabled"] if enabled else ["disabled"])
+
+    return Switches()
+
+
 def run_gui(mode="sbs", panel=True):
     import tkinter as tk
     from tkinter import ttk
@@ -677,13 +883,19 @@ def run_gui(mode="sbs", panel=True):
     except Exception:
         pass
 
-    header = tk.Label(root, text="戴好头显 → 点击下方「启动游戏」进入 VR",
+    top = tk.Frame(root)
+    top.pack(fill="x")
+    header = tk.Label(top, text="戴好头显 → 点击下方「启动游戏」进入 VR",
                       anchor="w", padx=10, pady=6)
     header.pack(fill="x")
+    model = fam_switches(top, SELF, say)
+    model.pack(fill="x", padx=10, pady=(0, 6))
 
-    txt = tk.Text(root, height=16, wrap="none", font=("Consolas", 9))
+    txt = tk.Text(root, height=8, wrap="none", font=("Consolas", 9))
     txt.pack(fill="both", expand=True, padx=10)
     txt.configure(state="disabled")
+    if model.load_error:
+        say("模型设置读取失败，按旧开关显示：" + model.load_error)
 
     bar = tk.Frame(root)
     bar.pack(fill="x", padx=10, pady=8)
@@ -693,6 +905,7 @@ def run_gui(mode="sbs", panel=True):
             say("正在启动中，请稍候...")
             return
         state["starting"] = True
+        model.set_enabled(False)
         def worker():
             try:
                 say("--- 启动 ---")
@@ -713,6 +926,8 @@ def run_gui(mode="sbs", panel=True):
                 say("完整错误已写入 out\\launcher_error.txt")
             finally:
                 state["starting"] = False
+                if state["alive"]:
+                    root.after(0, model.set_enabled, True)
         threading.Thread(target=worker, daemon=True).start()
 
     def do_stop():
@@ -781,6 +996,22 @@ def _main():
             result = {"root": ROOT, "build": B, "game": str(discover_game(override=selected))}
             build = detect_build(result['game'])
             result['steam_build'] = build.steam if build else None
+            try:
+                explore, match = read_switches(SELF)
+                result['explore3d_enabled'] = explore
+                result['match3d_enabled'] = match
+                result['fam_enabled'] = explore or match
+            except (OSError, ValueError) as error:
+                result['explore3d_enabled'] = False
+                result['match3d_enabled'] = False
+                result['fam_enabled'] = False
+                result['fam_switch_reason'] = str(error)
+            try:
+                FamSession(result['game'], SELF, None).check(result['steam_build'], compatibility_only=True)
+                result['fam_compatible'] = True
+            except (OSError, ValueError) as error:
+                result['fam_compatible'] = False
+                result['fam_reason'] = str(error)
             status = 0 if build else 2
         except OSError as error:
             result = {"root": ROOT, "build": B, "error": str(error)}

@@ -6,6 +6,7 @@
 
 struct FrameControls {
     bool active=false, navigation=false, lastWorld=false;
+    bool cancelTable=false;
     unsigned previous=0, worldPad=0, stickHeld=0;
     WORD keys[16]={};
     bool configured=false;
@@ -25,10 +26,11 @@ struct FrameControls {
     }
     void reset() {
         if(active) PvrReleaseKeys();
-        active=navigation=false;
+        active=navigation=cancelTable=false;
         previous=worldPad=stickHeld=0;
     }
-    void apply(const PvrFrameInput& sample, HWND hwnd, bool world, bool triggerEdge) {
+    void apply(const PvrFrameInput& sample, HWND hwnd, bool world, bool triggerEdge, bool tableGrips=false, bool tableActive=false) {
+        cancelTable=false;
         if(!configured) load();
         if(active && lastWorld!=world){
             PvrReleaseKeys();
@@ -38,6 +40,9 @@ struct FrameControls {
         active=true;
         unsigned down=sample.buttons & 0xffff;
         unsigned edge=down & ~previous;
+        // Keep the physical state in previous even when the table owns this
+        // squeeze. Leaving a page with the grip held must not send Enter.
+        if(world && tableGrips)edge&=~(3u<<14);
         // Rolling across a diagonal must not produce a second menu step.
         const unsigned oldDir=previous&0xf0;
         const unsigned opposite=((oldDir&0x50)<<1)|((oldDir&0xa0)>>1);
@@ -59,6 +64,8 @@ struct FrameControls {
         // Coalesce simultaneous aliases, preserving sequential presses.
         bool sent[256]={};
         auto send=[&](WORD key){
+            if(world && (tableActive || tableGrips) && (key==VK_RETURN || key==VK_SPACE))return;
+            if(world && (tableActive || (tableGrips && (down&(3u<<14)))) && key==VK_ESCAPE){cancelTable=true;return;}
             if(key && key<256 && !sent[key]){
                 sent[key]=true;
                 PvrQueueKey(key,hwnd);

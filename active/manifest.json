@@ -1,0 +1,22 @@
+{
+  "game_utoc_sha256": "6a4290fe24af158daa1630ae76bb4a34b855ae01df088b4e911c7aec40ba89e0",
+  "files": {
+    "PukeVR_Active_084_P.pak": "78513e015662b1491c039cd0affed7aff6927f589577a913710323d7836c0f11"
+  },
+  "paths": [
+    "Player/T_PLAYER_LIGHTER_A.mp4",
+    "Player/T_PLAYER_TWOHAND_A.mp4",
+    "Player/T_PLAYER_ICEPICK_A.mp4",
+    "Player/T_PLAYER_PRAY_A.mp4",
+    "Player/T_PLAYER_BELL_A.mp4",
+    "Player/T_PLAYER_HAMMER_A.mp4",
+    "Player/T_PLAYER_DOPING_A.mp4",
+    "Player/T_PLAYER_COINTOSS_A_01.mp4",
+    "Player/T_PLAYER_PUKEYKISS_A.mp4",
+    "Player/T_PLAYER_RESETSHOT_A.mp4"
+  ],
+  "frames": 5,
+  "fps": 24,
+  "audio": false,
+  "pak": 12
+}

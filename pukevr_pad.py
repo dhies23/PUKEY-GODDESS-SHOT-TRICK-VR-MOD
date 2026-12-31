@@ -297,8 +297,8 @@ def main():
             time.sleep(.002)
             continue
         lx, ly, rx, ry, lt, rt, buttons, turn = sample[1]
-        # Keep the route selected on the physical rising edge until release, even
-        # when confirming the menu changes the presentation mode mid-press.
+        # A single physical press has one owner. A menu crossing consumes
+        # even the short extension of a button that has already been released.
         in_world = u32(base, OFF_WORLD) == MAGIC_WORLD and u32(base, OFF_WORLD + 8)
         gameplay = bool(in_world or os.path.exists(os.path.join(ROOT, "hud_dup")))
         was_down = confirm.was_down
@@ -307,6 +307,8 @@ def main():
             menu_press = not gameplay
             if menu_press and os.path.exists(os.path.join(ROOT, "buttons_only")):
                 _menu_enter()
+        elif not gameplay and (buttons & 1):
+            menu_press = True
 
         interact = bool(buttons & 1) and gameplay and not menu_press
         back = bool(buttons & 2) and gameplay

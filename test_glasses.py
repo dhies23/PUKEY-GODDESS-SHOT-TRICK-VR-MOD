@@ -32,21 +32,23 @@ def run():
             route(0,address,False)
             assert not clicks() and not p.u32(address,1080)
         publish(mode=1)
-        assert route(0,address,False,True)==(0,True)
+        assert route(0,address,False,True)==(0,False)
         assert not p.u32(address,1080) and not clicks()
         route(0,address,False)
         publish()
         assert route(0,address,False,True)==(0,False)
         assert route(0,address,False,True)==(0,False)
-        assert clicks()==[(12,0x201,1,543|(210<<16))]
-        assert [m.args[1] for m in gui.PostMessage.call_args_list]==[0x201,0x202]
+        assert not clicks()
+        assert not route(0,address,False,False,False)[1]
+        publish()
+        assert route(0,address,False,True,True)==(0,False) and not clicks()
         assert p.u32(address,1080)
         route(0,address,False)
         publish()
         gui.ScreenToClient.side_effect=lambda *args: publish(44) or (543,210)
         assert route(0,address,False,True)==(0,False)
         gui.ScreenToClient.side_effect=None
-        assert len(clicks())==1 and not api.mouse_event.called and not api.SetCursorPos.called
+        assert not clicks() and not api.mouse_event.called and not api.SetCursorPos.called
         route(0,address,False)
         gui.PostMessage.reset_mock()
         print('PASS mirror, native focus modes, stale, torn, changed and held selection')
@@ -134,8 +136,8 @@ def run():
         time.sleep(.25)  # outside the touch-to-click debounce interval
         assert route(8,address,False)==(8,False)
         publish()
-        assert route(0,address,False,True)==(0,True)
-        print('PASS stick and keyboard selection with no cursor sweep')
+        assert route(0,address,False,True)==(0,False)
+        print('PASS stick navigation cannot submit a glass without a grip')
 
         route=a.make_assist(p)
         gui.PostMessage.reset_mock()
@@ -158,7 +160,7 @@ def run():
             publish(ident=target)
             assert route(0,address,False,True,True)==(0,False)
             assert route(0,address,False,True,True)==(0,False)
-            assert len(clicks())==target-44
+            assert not clicks() and p.u32(address,1080)
             route(0,address,False)
         print('PASS pointer wake once, no delayed click, old hand invalidated, three different glass IDs')
 
@@ -169,7 +171,7 @@ def run():
         struct.pack_into('<Q',buf,1288,k.GetTickCount64())
         struct.pack_into('<IIffQ',buf,3800,18,71,.25,.5,k.GetTickCount64())
         assert route(0,address,False,True,True)==(0,False)
-        assert len(clicks())==4 and clicks()[-1]==(12,0x201,1,960|(1080<<16))
+        assert len(clicks())==1 and clicks()[-1]==(12,0x201,1,960|(1080<<16))
         print('PASS panel ray has priority over glass selection with no second confirmation')
         route(0,address,False)
         time.sleep(.26)
@@ -177,7 +179,7 @@ def run():
         gui.ScreenToClient.return_value=(-1,210)
         api.SetCursorPos.reset_mock()
         assert route(0,address,False,True,True)==(0,False)
-        assert len(clicks())==4 and api.SetCursorPos.call_count==1
+        assert len(clicks())==1 and not api.SetCursorPos.called
         route(0,address,False)
         time.sleep(.03)
         publish(ident=47)
@@ -186,8 +188,8 @@ def run():
             return 512,240
         gui.ScreenToClient.side_effect=swap_hand
         assert route(0,address,False,True,True)==(0,False)
-        assert len(clicks())==4
-        print('PASS out-of-client cursor rearmed without click, mid-click hand switch cancelled')
+        assert len(clicks())==1
+        print('PASS no trigger click or cursor warp after switching hands or leaving the client')
 
         route=a.make_assist(p)
         gui.ScreenToClient.side_effect=None
@@ -214,7 +216,7 @@ def run():
         assert route(0,address,False,True,True)==(0,False) and not clicks()
         route(0,address,False)
         publish(45)
-        assert route(0,address,False,True,True)==(0,False) and len(clicks())==1
+        assert route(0,address,False,True,True)==(0,False) and not clicks()
         print('PASS passive hover before trigger, switch/leave, drag lock and no delayed confirmation')
 
 if __name__=='__main__':

@@ -134,6 +134,12 @@ class Desktop:
             if not hwnd or not gui.IsWindowVisible(hwnd) or gui.IsIconic(hwnd):
                 self.hide()
                 return
+            # The XR presenter can show the actual composed left eye, including
+            # hands and props. Only yield while that game's mirror is visible.
+            eye=gui.FindWindow('PukeVR.LeftEye.084',None)
+            if eye and gui.IsWindowVisible(eye) and gui.GetWindow(eye,4)==hwnd:  # GW_OWNER
+                self.hide()
+                return
             if self.overlay and (hwnd!=self.source or not gui.IsWindow(self.overlay)):
                 self.close()
             self.optics=projection(self.pad,base,self.depth)

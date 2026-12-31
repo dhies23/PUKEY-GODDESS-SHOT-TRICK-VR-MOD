@@ -73,6 +73,23 @@ struct UniversalState {
     unsigned blockedButtons=0;
     bool blockedAxis[2]={},blockedTrigger[2]={};
     bool previousSelect[2]={};
+    // A missing OpenXR action is not proof of a physical release. Keep
+    // this independent for every control, including each hand's Select.
+    struct LiveControl {
+        bool held=false,awaitRelease=false;
+        bool accept(bool live,bool neutral,bool resuming){
+            if(!live){
+                if(held || resuming)awaitRelease=true;
+                return false;
+            }
+            held=!neutral;
+            if(neutral)awaitRelease=false;
+            return !awaitRelease;
+        }
+    };
+    enum Channel { SelectKey, BackKey, DownKey, UpKey, SettingsKey, StickKey,
+                   GripKey, GripPressure, TriggerPressure, PadContact, StickMotion, ChannelCount };
+    LiveControl controls[2][ChannelCount]={};
     void onFocusLost(){
         *this=UniversalState{};
         refocusing=true;
@@ -99,37 +116,42 @@ struct UniversalState {
         for(int h=0;h<2;h++){
             XrActionStateGetInfo gi={XR_TYPE_ACTION_STATE_GET_INFO};
             gi.subactionPath=c.handPath[h];
-            auto button=[&](XrAction a,bool* active=nullptr){
+            auto& gate=controls[h];
+            auto button=[&](XrAction a,Channel key,bool* active=nullptr){
                 gi.action=a;
                 XrActionStateBoolean b={XR_TYPE_ACTION_STATE_BOOLEAN};
                 bool live=p_xrGetActionStateBoolean && XR_SUCCEEDED(p_xrGetActionStateBoolean(session,&gi,&b)) && b.isActive;
                 if(active) *active=live;
-                return live && b.currentState;
+                return gate[key].accept(live,!b.currentState,refocusing) && b.currentState;
             };
-            auto value=[&](XrAction a){
+            auto value=[&](XrAction a,Channel key){
                 gi.action=a;
                 XrActionStateFloat v={XR_TYPE_ACTION_STATE_FLOAT};
-                if(!p_xrGetActionStateFloat || XR_FAILED(p_xrGetActionStateFloat(session,&gi,&v)) || !v.isActive || !std::isfinite(v.currentState)) return 0.f;
+                bool live=p_xrGetActionStateFloat && XR_SUCCEEDED(p_xrGetActionStateFloat(session,&gi,&v)) && v.isActive && std::isfinite(v.currentState);
+                if(!gate[key].accept(live,v.currentState<.25f,refocusing))return 0.f;
                 return fminf(1.f,fmaxf(0.f,v.currentState));
             };
-            select[h]=button(c.buttonAAction);
-            if(select[h]) f.buttons|=1;
-            if(button(c.buttonBAction)) f.buttons|=2;
-            if(button(c.navDownAction)) f.buttons|=4;
-            if(button(c.navUpAction)) f.buttons|=8;
-            if(button(c.settings)) f.buttons|=1<<9;
-            if(button(c.stickClick)) f.buttons|=1<<(12+h);
-            grip[h]=button(c.gripClick)||value(c.gripAnalog)>=(grip[h]?.45f:.82f);
+            select[h]=button(c.buttonAAction,SelectKey);
+            const bool simple=vrTracking.profiles[h]==6;
+            if(select[h] && !simple) f.buttons|=1;
+            if(button(c.buttonBAction,BackKey)) f.buttons|=2;
+            if(button(c.navDownAction,DownKey)) f.buttons|=4;
+            if(button(c.navUpAction,UpKey)) f.buttons|=8;
+            if(button(c.settings,SettingsKey)) f.buttons|=1<<9;
+            if(button(c.stickClick,StickKey)) f.buttons|=1<<(12+h);
+            const float pressure=value(c.gripAnalog,GripPressure);
+            grip[h]=button(c.gripClick,GripKey)||pressure>=(grip[h]?fminf(.45f,vrSettings.threshold(true)*.65f):vrSettings.threshold(true));
             if(grip[h]) f.buttons|=1<<(14+h);
-            f.axes[4+h]=value(c.triggerAction);
-            bool pad=false,touched=button(c.padTouch,&pad);
+            f.axes[4+h]=simple?(select[h]?1.f:0.f):value(c.triggerAction,TriggerPressure);
+            bool pad=false,touched=button(c.padTouch,PadContact,&pad);
             gi.action=c.thumbstickAction;
             XrActionStateVector2f v={XR_TYPE_ACTION_STATE_VECTOR2F};
-            if(p_xrGetActionStateVector2f && XR_SUCCEEDED(p_xrGetActionStateVector2f(session,&gi,&v)) && v.isActive && (!pad||touched)){
-                float x=v.currentState.x,y=v.currentState.y;
-                if(std::isfinite(x)&&std::isfinite(y)&&fabsf(x)<=1.01f&&fabsf(y)<=1.01f){
-                    f.axes[h*2]=x; f.axes[h*2+1]=y;
-                }
+            bool live=p_xrGetActionStateVector2f && XR_SUCCEEDED(p_xrGetActionStateVector2f(session,&gi,&v)) && v.isActive;
+            float x=v.currentState.x,y=v.currentState.y;
+            live=live && std::isfinite(x) && std::isfinite(y) && fabsf(x)<=1.01f && fabsf(y)<=1.01f;
+            const bool neutral=(pad && !touched) || fmaxf(fabsf(x),fabsf(y))<=.15f;
+            if(gate[StickMotion].accept(live,neutral,refocusing) && (!pad || touched)){
+                f.axes[h*2]=x; f.axes[h*2+1]=y;
             }
         }
         route(f,world,selection,select);
@@ -139,7 +161,7 @@ struct UniversalState {
         rearm(f);
         for(int h=0;h<2;h++){
             if((select[h] && !previousSelect[h] && (f.buttons&1)) ||
-               (f.axes[4+h]>=.55f && !c.lastTriggerDown[h])) pointer=h;
+               (f.axes[4+h]>=vrSettings.threshold() && !c.lastTriggerDown[h])) pointer=h;
             previousSelect[h]=select[h];
         }
         if(!world) f.axes[0]=f.axes[1]=0;

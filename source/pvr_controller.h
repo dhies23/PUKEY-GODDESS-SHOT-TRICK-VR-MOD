@@ -10,6 +10,7 @@
 #include <openxr/openxr.h>
 #include "pvr_key_pulse.h"
 #include "frame_controls.h"
+#include "vr_tracking.h"
 
 struct PvrControllerManager
 {
@@ -37,6 +38,7 @@ struct PvrControllerManager
     bool        hasAim;
     int         activeHand;        // 1 = right, 0 = left, -1 = none
     bool        aimValid[2];
+    bool        aimTracked[2];
     XrPosef     aimPose[2];
     float       triggerValue[2];
     bool handGrip[2];
@@ -137,7 +139,8 @@ inline void PvrTriggerHaptic(XrSession session, int hand, float durationSeconds 
     XrHapticVibration vib = { XR_TYPE_HAPTIC_VIBRATION };
     vib.duration = static_cast<XrDuration>(durationSeconds * 1e9);
     vib.frequency = XR_FREQUENCY_UNSPECIFIED;
-    vib.amplitude = amplitude;
+    vib.amplitude = vrSettings.haptic(amplitude);
+    if(vib.amplitude<=0.f)return;
 
     XrHapticActionInfo hai = { XR_TYPE_HAPTIC_ACTION_INFO };
     hai.action = g_pvrCtrl.hapticAction;
@@ -311,8 +314,12 @@ inline bool PvrInitControllers(XrInstance inst, XrSession session)
     return true;
 }
 
-inline void PvrPollControllers(XrSession session, XrSpace baseSpace, XrTime displayTime, PFN_xrLocateSpace pLocateSpace, bool isGameplayMode, HWND targetHwnd = nullptr)
+inline void PvrPollControllers(XrSession session, XrSpace baseSpace, XrTime displayTime, PFN_xrLocateSpace pLocateSpace, bool isGameplayMode, HWND targetHwnd = nullptr, bool tableGrips=false, bool tableActive=false, bool allowSheet=true)
 {
+    // An interrupted calibration keeps its draft, while the cinematic
+    // receives the controller buttons just like a normal story sequence.
+    const bool sheetInput=allowSheet && vrOptions.open;
+    if(!sheetInput)vrOptions.back=false;
     // Clear transient outputs before ALL early returns; retain edge history until sampled.
     for (int h = 0; h < 2; ++h) {
         g_pvrCtrl.triggerClicked[h] = g_pvrCtrl.buttonAClicked[h] = false;
@@ -322,11 +329,12 @@ inline void PvrPollControllers(XrSession session, XrSpace baseSpace, XrTime disp
         g_pvrCtrl.handGrip[h]=false;
         g_pvrCtrl.triggerDown[h] = g_pvrCtrl.buttonADown[h] = g_pvrCtrl.buttonBDown[h] = false;
         g_pvrCtrl.thumbstick[h] = {};
-        g_pvrCtrl.aimValid[h] = false;
+        g_pvrCtrl.aimValid[h] = g_pvrCtrl.aimTracked[h] = false;
     }
     g_pvrCtrl.hasAim = false;
     g_pvrCtrl.activeHand = -1;
     if (!g_pvrCtrl.ready || !session || !baseSpace || !p_xrSyncActions || !pLocateSpace) {
+        vrTracking.reset();
         universal.onFocusLost();
         frameControls.reset();
         return;
@@ -339,6 +347,7 @@ inline void PvrPollControllers(XrSession session, XrSpace baseSpace, XrTime disp
     const XrResult syncRes = p_xrSyncActions(session, &asi);
     g_pvrCtrl.lastSyncResult = static_cast<int>(syncRes);
     if (syncRes != XR_SUCCESS) {
+        vrTracking.reset();
         universal.onFocusLost();
         frameControls.reset();
         PvrReleaseKeys();
@@ -389,7 +398,7 @@ inline void PvrPollControllers(XrSession session, XrSpace baseSpace, XrTime disp
             if (useFrame || (XR_SUCCEEDED(p_xrGetActionStateFloat(session, &asgi, &asf)) && asf.isActive)) {
                 if(useFrame) asf.currentState=frame.axes[4+h];
                 g_pvrCtrl.triggerValue[h] = asf.currentState;
-                const bool down = (asf.currentState >= (g_pvrCtrl.lastTriggerDown[h] ? 0.25f : 0.55f));
+                const bool down = (asf.currentState >= (g_pvrCtrl.lastTriggerDown[h] ? 0.25f : vrSettings.threshold()));
                 if (down && !g_pvrCtrl.lastTriggerDown[h]) {
                     g_pvrCtrl.triggerClicked[h] = true;
                     PvrTriggerHaptic(session, h, 0.035f, 0.6f);
@@ -429,7 +438,8 @@ inline void PvrPollControllers(XrSession session, XrSpace baseSpace, XrTime disp
                 if (down && !g_pvrCtrl.lastButtonBDown[h]) {
                     g_pvrCtrl.buttonBClicked[h] = true;
                     PvrTriggerHaptic(session, h, 0.030f, 0.4f);
-                    if (!useFrame && (!PvrPadMode() || !isGameplayMode)) PvrSendKeyPress(VK_ESCAPE, targetHwnd);
+                    if(!useFrame && sheetInput)vrOptions.back=true;
+                    else if (!useFrame && !tableActive && (!PvrPadMode() || !isGameplayMode)) PvrSendKeyPress(VK_ESCAPE, targetHwnd);
                 }
                 g_pvrCtrl.lastButtonBDown[h] = down;
                 g_pvrCtrl.buttonBDown[h] = down;
@@ -465,6 +475,7 @@ inline void PvrPollControllers(XrSession session, XrSpace baseSpace, XrTime disp
             XrActionStateVector2f asv = { XR_TYPE_ACTION_STATE_VECTOR2F };
             if (useFrame || (XR_SUCCEEDED(p_xrGetActionStateVector2f(session, &asgi, &asv)) && asv.isActive)) {
                 if(useFrame) asv.currentState={frame.axes[h*2],frame.axes[h*2+1]};
+                if(sheetInput)asv.currentState={};
                 g_pvrCtrl.thumbstick[h] = asv.currentState;
 
                 if (h == 0) {
@@ -548,7 +559,10 @@ inline void PvrPollControllers(XrSession session, XrSpace baseSpace, XrTime disp
                 if (XR_SUCCEEDED(pLocateSpace(g_pvrCtrl.aimSpace[h], baseSpace, displayTime, &loc))) {
                     if ((loc.locationFlags & (XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT)) ==
                         (XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT)) {
+                        if(!vrTracking.hand[h].apply(loc.pose,displayTime,vrSettings.values[0]))continue;
                         g_pvrCtrl.aimValid[h] = true;
+                        const auto tracked=XR_SPACE_LOCATION_POSITION_TRACKED_BIT|XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT;
+                        g_pvrCtrl.aimTracked[h]=(loc.locationFlags & tracked)==tracked;
                         g_pvrCtrl.aimPose[h] = loc.pose;
 
                         if (!g_pvrCtrl.hasAim || h==universal.pointer) {
@@ -586,6 +600,7 @@ inline void PvrPollControllers(XrSession session, XrSpace baseSpace, XrTime disp
     }
 
     for (int h = 0; h < 2; ++h) {
+        if(!g_pvrCtrl.aimValid[h])vrTracking.hand[h].last=0;
         if (!g_pvrCtrl.triggerDown[h]) g_pvrCtrl.lastTriggerDown[h] = false;
         if (!g_pvrCtrl.buttonADown[h]) g_pvrCtrl.lastButtonADown[h] = false;
         if (!g_pvrCtrl.buttonBDown[h]) g_pvrCtrl.lastButtonBDown[h] = false;
@@ -596,10 +611,23 @@ inline void PvrPollControllers(XrSession session, XrSpace baseSpace, XrTime disp
     }
 
     if(useFrame) {
-        frameControls.apply(frame,targetHwnd,isGameplayMode,g_pvrCtrl.triggerClicked[0] || g_pvrCtrl.triggerClicked[1]);
+        static bool holdBack=false;
+        holdBack=(frame.buttons&2u) && (holdBack || sheetInput);
+        if(sheetInput){
+            // Consume navigation before FrameControls can dispatch Q/E, Enter
+            // or Escape to a native control hidden by the VR page.
+            const unsigned edge=frame.buttons & ~frameControls.previous;
+            vrOptions.back=(edge & (2u|(1u<<8)|(1u<<9)|(1u<<12)|(1u<<14)))!=0;
+            frameControls.previous=frame.buttons;
+            frameControls.worldPad=0;frameControls.navigation=false;
+            for(int h=0;h<2;h++){
+                g_pvrCtrl.thumbstick[h]={};
+                g_pvrCtrl.buttonBDown[h]=g_pvrCtrl.buttonBClicked[h]=false;
+            }
+        }else frameControls.apply(frame,targetHwnd,isGameplayMode,g_pvrCtrl.triggerClicked[0] || g_pvrCtrl.triggerClicked[1],tableGrips,tableActive);
         for(int h=0;h<2;h++) {
             g_pvrCtrl.lastNavDown[h]=g_pvrCtrl.lastNavUp[h]=false;
-            if(!isGameplayMode) g_pvrCtrl.buttonBDown[h]=false;
+            if(!isGameplayMode || holdBack) g_pvrCtrl.buttonBDown[h]=false;
             if(frameControls.navigation) g_pvrCtrl.buttonAClicked[h]=false;
         }
     }

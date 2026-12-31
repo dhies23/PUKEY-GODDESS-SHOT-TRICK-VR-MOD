@@ -48,8 +48,9 @@ inline bool readFingers(FingerPacket& out,ULONGLONG now){
 }
 
 inline FingerPose basicFingers(float trigger,bool grip){
-    float bend=grip?.92f:.20f;
-    return {{grip?.8f:.22f,trigger,bend,bend,bend},{.5f,.32f,.3f,.3f},-1};
+    if(grip)return {{.8f,trigger,.92f,.92f,.92f},{.5f,.32f,.3f,.3f},-1};
+    // Fan the free fingers as in Twohand. The index stays on the pointer axis.
+    return {{.12f,trigger,.14f,.18f,.24f},{.62f,.48f,.49f,.56f},-1};
 }
 struct FingerFilter{
     FingerPose current={};

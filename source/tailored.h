@@ -3,7 +3,7 @@
 struct TailorVertex {
     float x,y,z,nx,ny,nz;
     int material,digit;
-    float t,weight;
+    float t,weight,paint;
 };
 #include "tailored_mesh.inc"
 
@@ -16,9 +16,9 @@ struct TailoredHands {
     } poses[2]={};
     struct View {
         float tanFov[4],eye[4];
-        float lit[7][4],shade[7][4];
+        float lit[2][4],shade[2][4];
     } view={};
-    static_assert(sizeof(Pose)==16*(4+3*65) && sizeof(TailorVertex)==40,"shader layout");
+    static_assert(sizeof(Pose)==16*(4+3*65) && sizeof(TailorVertex)==44,"shader layout");
     unsigned tracked=0;
     ID3D11VertexShader* vs=nullptr;
     ID3D11PixelShader* ps=nullptr;
@@ -47,18 +47,18 @@ struct TailoredHands {
         static const char shader[]=R"(
 struct Bone {float4 x,y,z;};
 cbuffer Hand:register(b0){float4 origin,right,up,back; Bone bones[65];};
-cbuffer Camera:register(b1){float4 tangents,eye; float4 lit[7],shade[7];};
+cbuffer Camera:register(b1){float4 tangents,eye; float4 lit[2],shade[2];};
 struct Input {
     float3 pos:POSITION;
     float3 n:NORMAL;
     int2 id:BLENDINDICES;
-    float2 blend:BLENDWEIGHT;
+    float3 blend:BLENDWEIGHT;
 };
 struct V {
     float4 pos:SV_Position;
     float3 n:NORMAL;
     nointerpolation int mat:TEXCOORD0;
-    float stripe:TEXCOORD1;
+    float paint:TEXCOORD1;
     nointerpolation float hull:TEXCOORD2;
 };
 V vertex(Input i,uint passID:SV_InstanceID){
@@ -85,25 +85,19 @@ V vertex(Input i,uint passID:SV_InstanceID){
     float d=-v.z;
     o.pos=float4((2*v.x-(tangents.y+tangents.x)*d)/(tangents.y-tangents.x),
         (2*v.y-(tangents.z+tangents.w)*d)/(tangents.z-tangents.w),d-.025,d);
-    o.stripe=dot(i.pos,float3(114,-185,389));
+    o.paint=i.blend.z;
     return o;
 }
 float4 pixel(V i,bool front:SV_IsFrontFace):SV_Target{
-    float light=dot(normalize(i.n),normalize(float3(-.49,.79,.19)));
-    float slope=fwidth(light);
-    float aa=clamp(.46*slope,.017,.11);
-    float width=fwidth(i.stripe);
-    float3 c=lit[3].rgb;
+    // The rest-space light patches turn with the fingers. Preserve the
+    // painted design while allowing hand rotation to move the light edge.
+    float light=dot(normalize(i.n),normalize(float3(-.49,.79,.19)))+1.86*i.paint;
+    float aa=clamp(.48*fwidth(light),.017,.28);
+    float3 c=lit[1].rgb;
     if(i.hull!=0){
-        if(i.mat==3 || front!=(i.hull>0))discard;
-    }else if(i.mat!=3){
-        float band=smoothstep(.242-aa,.242+aa,light);
-        c=lerp(shade[i.mat].rgb,lit[i.mat].rgb,band);
-        // Fine strokes cling to the fabric. Fade them out before they alias in the headset.
-        float stroke=1-smoothstep(.115,.205+.16*width,abs(frac(i.stripe)-.5));
-        float reach=clamp(10*slope/max(.15,width*8),.05,.24);
-        float fringe=1-smoothstep(reach*.62,reach,abs(light-.242));
-        if(i.mat<=1)c=lerp(c,shade[i.mat].rgb,fringe*stroke*(1-smoothstep(.21,.45,width)));
+        if(i.mat==1 || front!=(i.hull>0))discard;
+    }else if(i.mat==0){
+        c=lerp(shade[0].rgb,lit[0].rgb,smoothstep(.068-aa,.068+aa,light));
     }
     if(eye.w>0)c=lerp(c/12.92,pow(saturate((c+.055)/1.055),2.4),step(.04045,c));
     return float4(c,1);
@@ -120,7 +114,7 @@ float4 pixel(V i,bool front:SV_IsFrontFace):SV_Target{
             {"POSITION",0,DXGI_FORMAT_R32G32B32_FLOAT,0,0,D3D11_INPUT_PER_VERTEX_DATA,0},
             {"NORMAL",0,DXGI_FORMAT_R32G32B32_FLOAT,0,12,D3D11_INPUT_PER_VERTEX_DATA,0},
             {"BLENDINDICES",0,DXGI_FORMAT_R32G32_SINT,0,24,D3D11_INPUT_PER_VERTEX_DATA,0},
-            {"BLENDWEIGHT",0,DXGI_FORMAT_R32G32_FLOAT,0,32,D3D11_INPUT_PER_VERTEX_DATA,0}
+            {"BLENDWEIGHT",0,DXGI_FORMAT_R32G32B32_FLOAT,0,32,D3D11_INPUT_PER_VERTEX_DATA,0}
         };
         HRESULT hr=dev->CreateVertexShader(bin->GetBufferPointer(),bin->GetBufferSize(),nullptr,&vs);
         if(SUCCEEDED(hr))hr=dev->CreateInputLayout(desc,4,bin->GetBufferPointer(),bin->GetBufferSize(),&layout);
@@ -138,8 +132,9 @@ float4 pixel(V i,bool front:SV_IsFrontFace):SV_Target{
         if(FAILED(dev->CreateBuffer(&buf,nullptr,&joints)))return false;
         buf.ByteWidth=sizeof(View);
         if(FAILED(dev->CreateBuffer(&buf,nullptr,&camera)))return false;
-        const float ink[]={.00129f,.00099f,.0011f,0,.00056f,.00041f,.00022f};
-        for(int i=0;i<7;i++){
+        static_assert(_countof(tailorColors)==2 && _countof(tailorShadows)==2,"hand palette");
+        const float ink[]={.00136f,0};
+        for(int i=0;i<2;i++){
             memcpy(view.lit[i],tailorColors[i],12);
             memcpy(view.shade[i],tailorShadows[i],12);
             view.lit[i][3]=ink[i];

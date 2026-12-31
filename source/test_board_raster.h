@@ -16,18 +16,40 @@ struct RasterProbe {
     Ptr<ID3D11Buffer> constants;
     Ptr<ID3D11Texture2D> image,readback;
     Ptr<ID3D11RenderTargetView> target;
-    struct Params {float m[16],width,height,edge,pass;} params={};
+    struct Params {float m[16],width,height,edge,pass,box[4];} params={};
     RasterProbe(){
         assert(SUCCEEDED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,nullptr,0,
             D3D11_SDK_VERSION,&device,nullptr,&ctx)));
         const char* shader=R"(
-            cbuffer Params {row_major float4x4 m; float2 size; float split; float drawIndex;};
+            cbuffer Params {row_major float4x4 m; float2 size; float split; float drawIndex; float4 box;};
             struct V {float4 p:SV_Position; float2 uv:TEXCOORD0;};
             V VS(uint i:SV_VertexID){
                 V v;float2 uv=float2(i&1,i>>1);
                 v.p=mul(float4(uv*size,0,1),m);v.uv=uv;return v;
             }
             float4 PS(V v):SV_Target {
+                if(split==5){
+                    // Render one inset ink quad per submitted glyph. Additive
+                    // blending also exposes two copies at exactly the same pixel.
+                    float2 d=abs(v.uv*size-box.xy);
+                    bool ink=all(d<box.zw);
+                    return float4(0,ink?.25:0,0,ink?.25:0);
+                }
+                if(split==3 || split==4){
+                    // Test marks inside the game text and help button bounds.
+                    if((drawIndex==0)!=(v.p.x<size.x*.5))return float4(1,0,0,0);
+                    float y=split==3?.69:.82;
+                    bool glyph=abs(v.uv.x-.5)<.15 && abs(v.uv.y-y)<.025;
+                    bool help=abs(v.uv.x-.728)<.018 && abs(v.uv.y-y)<.036;
+                    return float4(0,glyph?1:0,help?1:0,1);
+                }
+                if(split==2){
+                    // A full screen dimmer behind two distant source buttons.
+                    bool back=drawIndex==0 || drawIndex==2;
+                    bool inside=abs(v.uv.x-(back?.08:.92))<.061 && abs(v.uv.y-.92)<.031;
+                    if((drawIndex<2)!=(v.p.x<size.x*.5) || !inside)return float4(1,0,0,1);
+                    return back?float4(0,1,0,1):float4(0,0,1,1);
+                }
                 if(split<0){
                     if((drawIndex==0)!=(v.p.x<size.x*.5))return float4(1,0,0,0);
                     // A coin and two frame rails cross the old dialogue cut.
@@ -85,7 +107,12 @@ struct RasterProbe {
         memcpy(params.m,matrix,sizeof(params.m));params.pass=(float)index;
         ctx->UpdateSubresource(constants.Get(),0,nullptr,&params,0,0);ctx->Draw(4,0);
     }
-    void verify(bool front){
+    void glyph(const float* matrix,const SF_Zone& cut,float l,float t,float r,float b){
+        params.box[0]=(l+r)*.5f;params.box[1]=(t+b)*.5f;
+        params.box[2]=(r-l)*.39f;params.box[3]=(b-t)*.39f;
+        draw(matrix,cut,0);
+    }
+    void verify(bool front,int expectedRows=0){
         ctx->CopyResource(readback.Get(),image.Get());D3D11_MAPPED_SUBRESOURCE map;
         assert(SUCCEEDED(ctx->Map(readback.Get(),0,D3D11_MAP_READ,0,&map)));
         int w=(int)params.width,h=(int)params.height,hits[4]={},wrong=0;
@@ -95,7 +122,7 @@ struct RasterProbe {
             bool ink[2]={},coin[2]={};
             for(int x=0;x<w;x++){
                 auto pixel=row+x*4;
-                wrong+=pixel[0]!=0;
+                wrong+=pixel[0]!=0 || (params.edge==5 && pixel[3]>65);
                 ink[x>=w/2]|=pixel[3]!=0;
                 coin[x>=w/2]|=pixel[2]!=0;
                 hits[2*(x>=w/2)]+=pixel[1]!=0;hits[2*(x>=w/2)+1]+=pixel[2]!=0;
@@ -107,6 +134,22 @@ struct RasterProbe {
         }
         ctx->Unmap(readback.Get(),0);
         assert(!wrong);
+        if(params.edge==5){
+            for(int e=0;e<2;e++){
+                assert(lines[e]==expectedRows && inkHeight[e]>=expectedRows*6 && hits[e*2]>expectedRows*120);
+            }
+            return;
+        }
+        if(params.edge==3 || params.edge==4){
+            for(int eye=0;eye<2;eye++){
+                assert(hits[2*eye]>100 && hits[2*eye+1]>20);
+            }
+            return;
+        }
+        if(params.edge==2){
+            for(int n:hits)assert(n>w*h/2000 && n<w*h/200);
+            return;
+        }
         if(params.edge<0){
             for(int i=0;i<2;i++){
                 assert(lines[i]==1 && inkHeight[i]>h/10);

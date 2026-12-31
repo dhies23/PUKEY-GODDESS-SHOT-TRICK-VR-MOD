@@ -93,6 +93,23 @@ int main(){
     sample.buttons=0;test.apply(sample,h,true,false);assert(!test.worldPad);
  }
  pump(20);assert(downs==before);assert(GetForegroundWindow()!=h);
+ before=downs;
+ sample.buttons=3u<<14;test.apply(sample,h,true,false,true);test.apply(sample,h,true,false,false);
+ test.apply(sample,h,false,false,false);pump(140);assert(downs==before);
+ sample.buttons=0;test.apply(sample,h,true,false);sample.buttons=1u<<15;
+ test.apply(sample,h,true,false);pump(140);assert(downs==before+1 && received==VK_RETURN);
+ sample.buttons=0;test.apply(sample,h,true,false);
+ puts("PASS reserved table grips and no leaked Enter or Esc on leaving the table");
+ before=downs;
+ sample.buttons=(1u<<12)|(1u<<13);
+ test.apply(sample,h,true,false,true,true);assert(test.cancelTable);
+ test.apply(sample,h,true,false,false,false);assert(!test.cancelTable);
+ sample.buttons=0;test.apply(sample,h,true,false);
+ test.keys[13]=VK_SPACE;sample.buttons=(1u<<13)|(1u<<15);
+ test.apply(sample,h,true,false,true);pump(150);assert(downs==before && ups==downs);
+ sample.buttons=0;test.apply(sample,h,true,false);
+ test.keys[13]=VK_RETURN;
+ puts("PASS no Esc, Enter or Space from shortcuts during table use or cancellation");
  puts("PASS Frame D-pad menu, hold/release, A and ray switch, shoulders, grips, world D-pad isolation");
  PvrReleaseKeys();
  before=downs;

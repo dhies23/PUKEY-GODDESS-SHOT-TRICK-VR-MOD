@@ -1,0 +1,477 @@
+{
+  "format": "PVM2",
+  "units": "metres",
+  "sourceRoot": "GameAssets",
+  "files": {
+    "GUI_Item_340pxSQ_StuffedAnimal.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/Prop/Skill/Texture/GUI_Item_340pxSQ_StuffedAnimal.uasset.png",
+      "sha256": "7062b98334b79961baed682c78c86db916bd0afc7438133239f44d42177026bf"
+    },
+    "T_PLAYER_HAMMER_A_000012.png": {
+      "path": "Frames/Player/T_PLAYER_HAMMER_A/000012.png",
+      "sha256": "f26fa17f7135a33c990ad91ce1736e8675c8b2a893c63f012733df47cdf9bae6"
+    },
+    "T_PLAYER_LIGHTER_A_000012.png": {
+      "path": "Frames/Player/T_PLAYER_LIGHTER_A/000012.png",
+      "sha256": "9fc7ee131230599bb87c1d852e8748e59d023f096024b964c5db571611a90344"
+    },
+    "T_PLAYER_LIGHTER_A_000045.png": {
+      "path": "Frames/Player/T_PLAYER_LIGHTER_A/000045.png",
+      "sha256": "0699afd63c598f1bde6d6441cbb6fe06af970097d72a765c4899f5ff8ef68c21"
+    },
+    "T_PLAYER_ICEPICK_A_000012.png": {
+      "path": "Frames/Player/T_PLAYER_ICEPICK_A/000012.png",
+      "sha256": "a1c275bb82495d03112d8671efd46f18fd7c5d5e5fd9cfdc42d942c09e306c2e"
+    },
+    "T_PLAYER_DOPING_A_000034.png": {
+      "path": "Frames/Player/T_PLAYER_DOPING_A/000034.png",
+      "sha256": "ff1d019cf8d0a8b62e99970c3fc1ab3d689a005096a5c7691bdb59524f590b91"
+    },
+    "T_GLASS_A_TYPEB_0001.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/Prop/Glass/Texture/T_GLASS_A_TYPEB/T_GLASS_A_TYPEB_0001.uasset.png",
+      "sha256": "7976faa2f5c978cc45a4666fc0117ea64674e0b090ff40f1a1f7b56023d7f65b"
+    },
+    "T_KEY_I_01_GoldKey.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/Prop/Key/T_KEY_I_01_GoldKey.uasset.png",
+      "sha256": "a57980cd581ac46595e2f50f032570bed0a4d37e1ce5b82c94d543ccaea5bfb6"
+    },
+    "T_COINFLIP_I_TYPEA.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/Prop/CoinFlip/Texture/T_COINFLIP_I_1212/T_COINFLIP_I_TYPEA.uasset.png",
+      "sha256": "3854e9b7d247538d335e8b7ee768d0b24c17397ffc75b83bc383becdeffed1fb"
+    },
+    "T_COINFLIP_I_TYPEB.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/Prop/CoinFlip/Texture/T_COINFLIP_I_1212/T_COINFLIP_I_TYPEB.uasset.png",
+      "sha256": "1ad94a67f9236d2379cf881118870cd51038ffe6f23f7f90a154540362608a63"
+    },
+    "T_PLAYER_BELL_A_000012.png": {
+      "path": "Frames/Player/T_PLAYER_BELL_A/000012.png",
+      "sha256": "46ac38c770814f7115b7d4d43b9915f66ea5e4cab515bac3a4a46c82f177f4a4"
+    },
+    "T_PLAYER_RESETSHOT_A_000034.png": {
+      "path": "Frames/Player/T_PLAYER_RESETSHOT_A/000034.png",
+      "sha256": "9a5b2e3c9cf7ec3b2de359d241c909325cbe671198c5925ba128fa1dde8ef5bf"
+    },
+    "T_CARD_I_00_Check_010_LEVEL1.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/Prop/Card/T_CARD_I_00_Check_010_LEVEL1.uasset.png",
+      "sha256": "5ed150e3e0d758177205b6bd28a0d12dcfec82286258711f2fdc76aba06064a1"
+    },
+    "T_CARD_I_99_Background.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/Prop/Card/T_CARD_I_99_Background.uasset.png",
+      "sha256": "20a0337798dceb82c0806417beabac405de73c61c53c62566ea09a6851bfff00"
+    },
+    "T_CARD_I_00_Twohand_020_LEVEL1.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/Prop/Card/T_CARD_I_00_Twohand_020_LEVEL1.uasset.png",
+      "sha256": "61a6663c6f533ed3f6d0abcb1cb8ba2bdf50e77ca283e6a14a75a8da05dc7b5e"
+    },
+    "T_CARD_I_01_Cooldown_030_LEVEL1.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/Prop/Card/T_CARD_I_01_Cooldown_030_LEVEL1.uasset.png",
+      "sha256": "16dad2f913e69a938fa02f865cbb5cc007a38d0bc8c163bbbb9357668ab225ee"
+    },
+    "T_CARD_I_01_Demonblessing_090_LEVEL1.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/Prop/Card/T_CARD_I_01_Demonblessing_090_LEVEL1.uasset.png",
+      "sha256": "193087c387e3bc62372fe0f92ffe3715bda1e74da8086935a0e25e721d40225f"
+    },
+    "T_CARD_I_01_Madnessbell_060_LEVEL1.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/Prop/Card/T_CARD_I_01_Madnessbell_060_LEVEL1.uasset.png",
+      "sha256": "3c5c459f6caef4c3e4bae4f74aec85f004575c12b56af58c1c846f994ebb23ec"
+    },
+    "T_CARD_I_01_Breakthrough_080_LEVEL1.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/Prop/Card/T_CARD_I_01_Breakthrough_080_LEVEL1.uasset.png",
+      "sha256": "b61cfb7c1ba870cbc9f6e793a31d74832cf4cea401afc3a8eb958c6b9034577c"
+    },
+    "T_CARD_I_01_Doping_110_LEVEL1.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/Prop/Card/T_CARD_I_01_Doping_110_LEVEL1.uasset.png",
+      "sha256": "3922643b205bb5ee291546b381ad85eb81f1e8bf558f45a722a322503c02d666"
+    },
+    "T_CARD_I_01_Heavenhell_050_LEVEL1.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/Prop/Card/T_CARD_I_01_Heavenhell_050_LEVEL1.uasset.png",
+      "sha256": "08dfac8699d020845be2e427a559c0c4a3c013c98ed43fd08642b9cbf8076ce7"
+    },
+    "T_CARD_I_01_Pukeykiss_070_LEVEL1.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/Prop/Card/T_CARD_I_01_Pukeykiss_070_LEVEL1.uasset.png",
+      "sha256": "6af97731faa12a829db45864cfc6f3d0ed5e7393a1dd119d1a416656b836b6a8"
+    },
+    "T_CARD_I_01_Resetshot_100_LEVEL1.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/Prop/Card/T_CARD_I_01_Resetshot_100_LEVEL1.uasset.png",
+      "sha256": "a0a412b0de609b5be92d7f675292a6edc9ba15fbb2109c725fe8b4a569b23ab6"
+    },
+    "T_CARD_I_02_Demonliver_500_LEVEL1.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/Prop/Card/T_CARD_I_02_Demonliver_500_LEVEL1.uasset.png",
+      "sha256": "f92b67f47a42e60e90c48eeb4d4f308ef9cf04ddd7de6bb30689264a36748c0e"
+    },
+    "T_CARD_I_02_Demonliver_500_LEVEL2.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/Prop/Card/T_CARD_I_02_Demonliver_500_LEVEL2.uasset.png",
+      "sha256": "37abbb451f4104eff9dc732a399efe90c14f3de6a47ff2dd0b2fddc37bc63ea5"
+    },
+    "T_CARD_I_02_Demonliver_500_LEVEL3.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/Prop/Card/T_CARD_I_02_Demonliver_500_LEVEL3.uasset.png",
+      "sha256": "4e1924a51e855a5a3b05bd286a327b865a1186ae867082bef8a4e8ee7df40c34"
+    },
+    "T_CARD_I_02_Demonliver_500_LEVEL4.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/Prop/Card/T_CARD_I_02_Demonliver_500_LEVEL4.uasset.png",
+      "sha256": "bff6478f37b4a925c29bff3a97c783447c01416b7f81b299acf8e3eaecfa87ee"
+    },
+    "T_CARD_I_02_Baddrunk_510_LEVEL1.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/Prop/Card/T_CARD_I_02_Baddrunk_510_LEVEL1.uasset.png",
+      "sha256": "1fe6232d0ff3520b1443f34dc0acdfc216d32866b4c6361b698a70480b9db45c"
+    },
+    "T_CARD_I_02_Baddrunk_510_LEVEL2.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/Prop/Card/T_CARD_I_02_Baddrunk_510_LEVEL2.uasset.png",
+      "sha256": "1fe6232d0ff3520b1443f34dc0acdfc216d32866b4c6361b698a70480b9db45c"
+    },
+    "T_CARD_I_02_Baddrunk_510_LEVEL3.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/Prop/Card/T_CARD_I_02_Baddrunk_510_LEVEL3.uasset.png",
+      "sha256": "1fe6232d0ff3520b1443f34dc0acdfc216d32866b4c6361b698a70480b9db45c"
+    },
+    "T_CARD_I_02_Baddrunk_510_LEVEL4.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/Prop/Card/T_CARD_I_02_Baddrunk_510_LEVEL4.uasset.png",
+      "sha256": "1fe6232d0ff3520b1443f34dc0acdfc216d32866b4c6361b698a70480b9db45c"
+    },
+    "N2_1_Number_blackborder.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/UI/Common/Number/N2_1_Number_blackborder.uasset.png",
+      "sha256": "d06ba10003cfec50688097e06ef6453641df5a9b3a9bd2ed14734d13dbd9ee90"
+    },
+    "N2_2_Number_blackborder.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/UI/Common/Number/N2_2_Number_blackborder.uasset.png",
+      "sha256": "7d7f02a0f6839d5f2293a07eb7dc8ec06ffd00ef130d7dd9aa4d5321acdca1c1"
+    },
+    "N2_3_Number_blackborder.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/UI/Common/Number/N2_3_Number_blackborder.uasset.png",
+      "sha256": "37ec43f1d2ef708f3382dec991545d20fa4d7a53ac343610958ef06b89276140"
+    },
+    "N2_4_Number_blackborder.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/UI/Common/Number/N2_4_Number_blackborder.uasset.png",
+      "sha256": "695ba9e067fe9f0ee9eff7548b53fac7fe60db83806e668e7d352bf5c4664135"
+    },
+    "N2_5_Number_blackborder.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/UI/Common/Number/N2_5_Number_blackborder.uasset.png",
+      "sha256": "eec9076f0a324ba848c6df9d941e545bf7a967462715fef53cd1a13c6545e3b3"
+    },
+    "N2_6_Number_blackborder.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/UI/Common/Number/N2_6_Number_blackborder.uasset.png",
+      "sha256": "7ce5d332cbe04fd9ee60a950fe7205b3a93eb283fd79fa60b96884ae82807b49"
+    },
+    "N2_7_Number_blackborder.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/UI/Common/Number/N2_7_Number_blackborder.uasset.png",
+      "sha256": "95d36930d41a6393175a730638a8cab4560dcd2906ac7d24946e20b6db77b371"
+    },
+    "N2_8_Number_blackborder.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/UI/Common/Number/N2_8_Number_blackborder.uasset.png",
+      "sha256": "2978d63fa1e81f90b2180e558af593da2c28efca7cb7cd667e0d021e0a7f2deb"
+    },
+    "N3_1_Number_focus.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/UI/Common/Number/N3_1_Number_focus.uasset.png",
+      "sha256": "abc0de9a52bbd0c50c8f9924735f14fea6db32d03cb4af89fac0b4ae77eccb8d"
+    },
+    "N3_2_Number_focus.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/UI/Common/Number/N3_2_Number_focus.uasset.png",
+      "sha256": "1f76cdf2a174096ab7f530945b8b1d8ef90b41c7e7404d5b6fa4a1ce4959aba4"
+    },
+    "N3_3_Number_focus.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/UI/Common/Number/N3_3_Number_focus.uasset.png",
+      "sha256": "5140580be8a43ae4a26e2e821054e17f992fdba6ae1e9da83749f17d32c20da5"
+    },
+    "N3_4_Number_focus.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/UI/Common/Number/N3_4_Number_focus.uasset.png",
+      "sha256": "463bf4dc28ed686451e65e12cef3850dda04c2c8ff0b8f6441df15cc8f6c1bdc"
+    },
+    "N3_5_Number_focus.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/UI/Common/Number/N3_5_Number_focus.uasset.png",
+      "sha256": "eeaacf858f216027eec22d304f4ebacc524bce18622a21090ca6565859e15b2f"
+    },
+    "N3_6_Number_focus.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/UI/Common/Number/N3_6_Number_focus.uasset.png",
+      "sha256": "a0010679eff130be92979e5b375de40c1621f733c469a02268507826978e471b"
+    },
+    "N3_7_Number_focus.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/UI/Common/Number/N3_7_Number_focus.uasset.png",
+      "sha256": "98710fef8ded2c97aebecb303373f938c89ebda43d6c16c40cc3c6ebf4b2c395"
+    },
+    "N3_8_Number_focus.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/UI/Common/Number/N3_8_Number_focus.uasset.png",
+      "sha256": "a84c4f8ed1ff6ff7f6dc20f1284d71e4935186d0dff5883ad2c2d3e20313a7f7"
+    },
+    "Bacchus_GUI_06_HandUI_OK-Cancel-01_normal_Hand_normal_obi_1W_Dup_0.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/UI/Daialogue/Bacchus_GUI_06_HandUI_OK-Cancel-01_normal_psd/Bacchus_GUI_06_HandUI_OK-Cancel-01_normal_Hand_normal_obi_1W_Dup_0.uasset.png",
+      "sha256": "a6a8924162ce66908db371e69c1e4dc5ab08c288b32d194e5611261cb525fe94"
+    },
+    "Bacchus_GUI_06_HandUI_OK-Cancel-01_normal_Hand_normal_obi_1W_Dup_1.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/UI/Daialogue/Bacchus_GUI_06_HandUI_OK-Cancel-01_normal_psd/Bacchus_GUI_06_HandUI_OK-Cancel-01_normal_Hand_normal_obi_1W_Dup_1.uasset.png",
+      "sha256": "2499ca7d4d5f521d411c3ccbd3486099da9ec0c30ebff61d0eb81db8983ef10f"
+    },
+    "Bacchus_GUI_06_HandUI_OK-Cancel-02_Focus_Hand_focus_obi_1W_Dup_0.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/UI/Daialogue/Bacchus_GUI_06_HandUI_OK-Cancel-02_Focus_psd/Bacchus_GUI_06_HandUI_OK-Cancel-02_Focus_Hand_focus_obi_1W_Dup_0.uasset.png",
+      "sha256": "829b1c7d3177a57931feb88a6a6b694bcdb9ca481db2407fb69e68827230ffaf"
+    },
+    "Bacchus_GUI_06_HandUI_OK-Cancel-02_Focus_Hand_focus_obi_1W_Dup_1.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/UI/Daialogue/Bacchus_GUI_06_HandUI_OK-Cancel-02_Focus_psd/Bacchus_GUI_06_HandUI_OK-Cancel-02_Focus_Hand_focus_obi_1W_Dup_1.uasset.png",
+      "sha256": "0e0e9f84ca50c155685d9e2fc895a47bf05042b3c6c62263de48963c4a5775a4"
+    },
+    "Bacchus_GUI_06_HandUI_OK-Cancel-01_normal_Hand_money_coin.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/UI/Daialogue/Bacchus_GUI_06_HandUI_OK-Cancel-01_normal_psd/Bacchus_GUI_06_HandUI_OK-Cancel-01_normal_Hand_money_coin.uasset.png",
+      "sha256": "aa581c4888b89a80c829dfd263862e86587dd8dcafe2233257dc1260d7a28d2e"
+    },
+    "FRAME_HEADING_SERIF.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/UI/Common/Texture/FRAME_HEADING_SERIF.uasset.png",
+      "sha256": "53ba66b08727a159d0ca07cb717b9b1962600dc38730f6282862ccc9de2c16f8"
+    },
+    "title03_Button_Hovered_.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/UI/Common/Texture/title03_Button_Hovered_.uasset.png",
+      "sha256": "aaefceaf6363827e1b41a5fc746f95d326c1b959a0404391def0f920d9b78b07"
+    },
+    "Base_Button_Normal_.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/UI/Common/Texture/Base_Button_Normal_.uasset.png",
+      "sha256": "2de9b8aedd09b99de1b4e0c8b6efa05aed0ebee3dff056fd2beb365493b9fc2d"
+    },
+    "Base_Button_Hovered_.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/UI/Common/Texture/Base_Button_Hovered_.uasset.png",
+      "sha256": "a3c263607a228e15236dd408a787950136a5cbb7660404164dec55bb06036bd3"
+    },
+    "zabuton_Normal.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/UI/Setting/Texture/zabuton_Normal.uasset.png",
+      "sha256": "5cf67de25742c36976eb9c0541cf4696b96b7144c1a93c032518102ecfcc089f"
+    },
+    "zabuton_Hover.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/UI/Setting/Texture/zabuton_Hover.uasset.png",
+      "sha256": "25ab4489f38aa2b3b0f6af6258b7b40857222a809f8be50af4c017fc902ef44c"
+    },
+    "DialogueBox_sub.uasset.png": {
+      "path": "Textures/PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Art/UI/Setting/Texture/DialogueBox_sub.uasset.png",
+      "sha256": "1f3e918460d386e0bfb3ca85c31256db1838bbffe35162e0785340c64dd7a4e8"
+    },
+    "T_PLAYER_TWOHAND_A_000069.png": {
+      "path": "Frames/Player/T_PLAYER_TWOHAND_A/000069.png",
+      "sha256": "ab7437a4ac76b3ac2c13cf120fb26c3227fb0128fdd2e784468d4bae477c3f2f"
+    }
+  },
+  "models": {
+    "Blessing | velvet familiar": {
+      "kind": 42,
+      "triangles": 12836
+    },
+    "Breakthrough • court mallet": {
+      "kind": 8,
+      "triangles": 3056
+    },
+    "Check • engraved lighter": {
+      "kind": 5,
+      "triangles": 1656
+    },
+    "Cooldown • ice pick": {
+      "kind": 3,
+      "triangles": 848
+    },
+    "Doping • syringe": {
+      "kind": 6,
+      "triangles": 1560
+    },
+    "Glass • fragment 01": {
+      "kind": 11,
+      "triangles": 28
+    },
+    "Glass • fragment 02": {
+      "kind": 12,
+      "triangles": 28
+    },
+    "Glass • fragment 03": {
+      "kind": 13,
+      "triangles": 28
+    },
+    "Glass • fragment 04": {
+      "kind": 14,
+      "triangles": 28
+    },
+    "Glass • fragment 05": {
+      "kind": 15,
+      "triangles": 28
+    },
+    "Glass • fragment 06": {
+      "kind": 16,
+      "triangles": 28
+    },
+    "Glass • fragment 07": {
+      "kind": 17,
+      "triangles": 28
+    },
+    "Glass • fragment 08": {
+      "kind": 18,
+      "triangles": 28
+    },
+    "Glass • fragment 09": {
+      "kind": 19,
+      "triangles": 28
+    },
+    "Glass • fragment 10": {
+      "kind": 20,
+      "triangles": 28
+    },
+    "Glass • fragment 11": {
+      "kind": 21,
+      "triangles": 28
+    },
+    "Glass • fragment 12": {
+      "kind": 22,
+      "triangles": 28
+    },
+    "Glass • fragment 13": {
+      "kind": 23,
+      "triangles": 28
+    },
+    "Glass • fragment 14": {
+      "kind": 24,
+      "triangles": 28
+    },
+    "Glass • fragment 15": {
+      "kind": 25,
+      "triangles": 28
+    },
+    "Glass • fragment 16": {
+      "kind": 26,
+      "triangles": 28
+    },
+    "Glass • fragment 17": {
+      "kind": 27,
+      "triangles": 28
+    },
+    "Glass • fragment 18": {
+      "kind": 28,
+      "triangles": 28
+    },
+    "Glass • fragment 19": {
+      "kind": 29,
+      "triangles": 28
+    },
+    "Glass • fragment 20": {
+      "kind": 30,
+      "triangles": 28
+    },
+    "Glass • fragment 21": {
+      "kind": 31,
+      "triangles": 28
+    },
+    "Glass • fragment 22": {
+      "kind": 32,
+      "triangles": 28
+    },
+    "Glass • fragment 23": {
+      "kind": 33,
+      "triangles": 28
+    },
+    "Glass • fragment 24": {
+      "kind": 34,
+      "triangles": 28
+    },
+    "Glass • fragment 25": {
+      "kind": 35,
+      "triangles": 28
+    },
+    "Glass • fragment 26": {
+      "kind": 36,
+      "triangles": 28
+    },
+    "Glass • fragment 27": {
+      "kind": 37,
+      "triangles": 28
+    },
+    "Glass • fragment 28": {
+      "kind": 38,
+      "triangles": 28
+    },
+    "Glass • tapered bowl and heavy foot": {
+      "kind": 1,
+      "triangles": 3552
+    },
+    "Glass • wine and meniscus": {
+      "kind": 1,
+      "triangles": 1152
+    },
+    "Goddess • gold key": {
+      "kind": 7,
+      "triangles": 3460
+    },
+    "Heaven and Hell • coin": {
+      "kind": 9,
+      "triangles": 768
+    },
+    "Madness • silver handbell": {
+      "kind": 4,
+      "triangles": 2208
+    },
+    "Reset • flintlock": {
+      "kind": 10,
+      "triangles": 3152
+    },
+    "Trick • printed card": {
+      "kind": 2,
+      "triangles": 288
+    },
+    "Wine • droplet": {
+      "kind": 39,
+      "triangles": 120
+    },
+    "Wine • splash crown": {
+      "kind": 41,
+      "triangles": 1152
+    },
+    "Wine • spreading pool": {
+      "kind": 40,
+      "triangles": 504
+    }
+  },
+  "images": [
+    "T_CARD_I_99_Background.uasset.png",
+    "T_CARD_I_00_Check_010_LEVEL1.uasset.png",
+    "T_CARD_I_00_Twohand_020_LEVEL1.uasset.png",
+    "T_CARD_I_01_Cooldown_030_LEVEL1.uasset.png",
+    "T_CARD_I_01_Demonblessing_090_LEVEL1.uasset.png",
+    "T_CARD_I_01_Madnessbell_060_LEVEL1.uasset.png",
+    "T_CARD_I_01_Breakthrough_080_LEVEL1.uasset.png",
+    "T_CARD_I_01_Doping_110_LEVEL1.uasset.png",
+    "T_CARD_I_01_Heavenhell_050_LEVEL1.uasset.png",
+    "T_CARD_I_01_Pukeykiss_070_LEVEL1.uasset.png",
+    "T_CARD_I_01_Resetshot_100_LEVEL1.uasset.png",
+    "T_CARD_I_02_Demonliver_500_LEVEL1.uasset.png",
+    "T_CARD_I_02_Demonliver_500_LEVEL2.uasset.png",
+    "T_CARD_I_02_Demonliver_500_LEVEL3.uasset.png",
+    "T_CARD_I_02_Demonliver_500_LEVEL4.uasset.png",
+    "T_CARD_I_02_Baddrunk_510_LEVEL1.uasset.png",
+    "T_CARD_I_02_Baddrunk_510_LEVEL2.uasset.png",
+    "T_CARD_I_02_Baddrunk_510_LEVEL3.uasset.png",
+    "T_CARD_I_02_Baddrunk_510_LEVEL4.uasset.png",
+    "GUI_Item_340pxSQ_StuffedAnimal.uasset.png",
+    "T_PLAYER_HAMMER_A_000012.png",
+    "T_PLAYER_LIGHTER_A_000012.png",
+    "T_PLAYER_LIGHTER_A_000045.png",
+    "T_PLAYER_ICEPICK_A_000012.png",
+    "T_PLAYER_DOPING_A_000034.png",
+    "T_GLASS_A_TYPEB_0001.uasset.png",
+    "T_KEY_I_01_GoldKey.uasset.png",
+    "T_COINFLIP_I_TYPEB.uasset.png",
+    "T_COINFLIP_I_TYPEA.uasset.png",
+    "T_PLAYER_BELL_A_000012.png",
+    "T_PLAYER_RESETSHOT_A_000034.png"
+  ],
+  "cardFronts": [
+    "T_CARD_I_99_Background.uasset.png",
+    "T_CARD_I_00_Check_010_LEVEL1.uasset.png",
+    "T_CARD_I_00_Twohand_020_LEVEL1.uasset.png",
+    "T_CARD_I_01_Cooldown_030_LEVEL1.uasset.png",
+    "T_CARD_I_01_Demonblessing_090_LEVEL1.uasset.png",
+    "T_CARD_I_01_Madnessbell_060_LEVEL1.uasset.png",
+    "T_CARD_I_01_Breakthrough_080_LEVEL1.uasset.png",
+    "T_CARD_I_01_Doping_110_LEVEL1.uasset.png",
+    "T_CARD_I_01_Heavenhell_050_LEVEL1.uasset.png",
+    "T_CARD_I_01_Pukeykiss_070_LEVEL1.uasset.png",
+    "T_CARD_I_01_Resetshot_100_LEVEL1.uasset.png",
+    "T_CARD_I_02_Demonliver_500_LEVEL1.uasset.png",
+    "T_CARD_I_02_Demonliver_500_LEVEL2.uasset.png",
+    "T_CARD_I_02_Demonliver_500_LEVEL3.uasset.png",
+    "T_CARD_I_02_Demonliver_500_LEVEL4.uasset.png",
+    "T_CARD_I_02_Baddrunk_510_LEVEL1.uasset.png",
+    "T_CARD_I_02_Baddrunk_510_LEVEL2.uasset.png",
+    "T_CARD_I_02_Baddrunk_510_LEVEL3.uasset.png",
+    "T_CARD_I_02_Baddrunk_510_LEVEL4.uasset.png"
+  ],
+  "triangles": 37096,
+  "sha256": "8ba1c879bf5061a3d5464fccbf685cd6a7d42ba4d66af680a278f68bee87b905"
+}

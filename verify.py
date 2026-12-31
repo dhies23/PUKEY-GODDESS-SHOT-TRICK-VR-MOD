@@ -40,11 +40,17 @@ if 'debug' in steps:
     finally:
         os.environ['_CL_']=previous
 if 'native' in steps:
-    for name in ('test_direct','test_glasses','test_match','test_cards','test_desktop'):
+    for name in ('test_direct','test_glasses','test_selection','test_match','test_help_focus','test_cards','test_checks','test_desktop','test_fam_session','test_fam_switches','test_prompt_session','test_prompt_boot','test_prompt_font','test_active_media','test_skill_skip','test_coin','test_table_debug','test_table_art'):
         run(sys.executable,name+'.py')
-    for name in ('build_board','test_spatial','test_touch','test_quality','build_frame_probe','build_game_look','build_check_profiles','build_universal_test'):
+    for name in ('build_board','test_card_identity','test_table','test_spatial','test_touch','test_quality','build_frame_probe','build_game_look','build_check_profiles','build_universal_test'):
         batch(name)
     run('build\\test_universal.exe')
+if 'gpu' in steps:
+    run('build\\test_quality.exe','--gpu')
+    run('build\\test_props.exe','--gpu')
+if 'movies' in steps:
+    run(sys.executable,'character/movies/test_pack.py')
+    run(sys.executable,'character/movies/check_media.py')
 if 'apps' in steps or 'offline_apps' in steps:
     run(sys.executable,'build_apps.py')
     run(sys.executable,'test_lifecycle.py',*(['--offline'] if 'offline_apps' in steps else []))

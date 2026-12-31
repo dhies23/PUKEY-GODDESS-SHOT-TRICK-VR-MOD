@@ -20,6 +20,7 @@ static int serial=0;
 static map<XrAction,int> types;
 static bool dump=false;
 static bool focused=true;
+static bool tracked=true;
 static XrResult XRAPI_PTR path(XrInstance,const char* s,XrPath* id){
     for(size_t i=1;i<paths.size();i++)if(paths[i]==s){*id=i;return XR_SUCCESS;}
     *id=paths.size();paths.push_back(s);return XR_SUCCESS;
@@ -40,9 +41,10 @@ static XrResult XRAPI_PTR action(XrActionSet,const XrActionCreateInfo* info,XrAc
 static XrResult XRAPI_PTR attach(XrSession,const XrSessionActionSetsAttachInfo*){return XR_SUCCESS;}
 static XrResult XRAPI_PTR space(XrSession,const XrActionSpaceCreateInfo* i,XrSpace* s){*s=(XrSpace)i->subactionPath;return XR_SUCCESS;}
 static XrResult XRAPI_PTR syncActions(XrSession,const XrActionsSyncInfo*){return focused?XR_SUCCESS:XR_SESSION_NOT_FOCUSED;}
+static XrPath inactiveHand=XR_NULL_PATH;
 static XrVector2f read(const XrActionStateGetInfo* i,XrBool32& active){
     auto k=bindings.find({i->action,i->subactionPath});
-    active=k!=bindings.end();
+    active=k!=bindings.end() && i->subactionPath!=inactiveHand;
     return active?samples[k->second]:XrVector2f{};
 }
 static XrResult XRAPI_PTR booleanState(XrSession,const XrActionStateGetInfo* i,XrActionStateBoolean* s){s->currentState=read(i,s->isActive).x>.5f;return XR_SUCCESS;}
@@ -51,6 +53,7 @@ static XrResult XRAPI_PTR vectorState(XrSession,const XrActionStateGetInfo* i,Xr
 static XrResult XRAPI_PTR poseState(XrSession,const XrActionStateGetInfo*,XrActionStatePose* s){s->isActive=true;return XR_SUCCESS;}
 static XrResult XRAPI_PTR locate(XrSpace,XrSpace,XrTime,XrSpaceLocation* l){
     l->locationFlags=XR_SPACE_LOCATION_POSITION_VALID_BIT|XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+    if(tracked)l->locationFlags|=XR_SPACE_LOCATION_POSITION_TRACKED_BIT|XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT;
     l->pose.orientation.w=1;return XR_SUCCESS;
 }
 static void poll(bool world=false){PvrPollControllers((XrSession)1,(XrSpace)1,1,locate,world,nullptr);}
@@ -71,17 +74,28 @@ int main(int argc,char**argv){
     puts("OpenXR simulation only - no hardware or game required");
     for(auto id:{"valve/index_controller","oculus/touch_controller","htc/vive_controller","microsoft/motion_controller","khr/simple_controller"}){
         bindings.clear();samples.clear();profile=id;frameControls.reset();
+        for(int h=0;h<2;h++)vrTracking.profile(h,("/interaction_profiles/"+profile).c_str());
         CHECK(PvrInitControllers((XrInstance)1,(XrSession)1));CHECK(g_pvrCtrl.suggestCount==5);
         auto& c=g_pvrCtrl;
-        poll();CHECK(c.activeHand==1);
+        poll();CHECK(c.activeHand==1 && c.aimTracked[0] && c.aimTracked[1]);
+        tracked=false;poll();CHECK(c.aimValid[0] && !c.aimTracked[0] && !c.aimTracked[1]);
+        tracked=true;poll();CHECK(c.aimTracked[1]);
         bool simple=profile=="khr/simple_controller",vive=profile=="htc/vive_controller";
         bool touch=profile=="oculus/touch_controller",face=touch||profile=="valve/index_controller";
         setInput(simple?"left/input/select/click":"left/input/trigger/value");
-        poll();CHECK(c.activeHand==0);CHECK(simple?c.buttonAClicked[1]:c.triggerClicked[0]);
+        poll();CHECK(c.activeHand==0);CHECK(c.triggerClicked[0] && !c.buttonAClicked[1] && !c.triggerClicked[1]);
         poll();CHECK(!c.triggerClicked[0]&&!c.buttonAClicked[1]);
         samples.clear();poll();
         setInput(face?"right/input/b/click":"right/input/menu/click");poll(true);CHECK(c.buttonBDown[1]);
         samples.clear();poll();
+        vrOptions.enter();
+        const char* back=face?"right/input/b/click":"right/input/menu/click";
+        setInput(back);poll(true);CHECK(vrOptions.back && !c.buttonBDown[1]);
+        samples.clear();poll(true);CHECK(!vrOptions.back);
+        setInput(back);
+        PvrPollControllers((XrSession)1,(XrSpace)1,1,locate,true,nullptr,false,false,false);
+        CHECK(c.buttonBDown[1] && !vrOptions.back && vrOptions.open);
+        samples.clear();vrOptions.cancel();poll();
         if(!simple){
             string stick=vive?"trackpad":"thumbstick";
             auto right=[&](float x,float y=0.f){
@@ -139,9 +153,52 @@ int main(int argc,char**argv){
                 samples.clear();poll();setInput("right/input/trigger/value");poll();CHECK(!frameControls.navigation);
             }
         }
+        samples.clear();poll(true);
+        const string rt=simple?"right/input/select/click":"right/input/trigger/value";
+        const string lt=simple?"left/input/select/click":"left/input/trigger/value";
+        setInput(rt);poll(true);CHECK(c.triggerDown[1]);
+        inactiveHand=c.handPath[1];poll(true);CHECK(!c.triggerDown[1]);
+        setInput(lt);poll(true);CHECK(c.triggerClicked[0]);
+        inactiveHand=XR_NULL_PATH;poll(true);
+        CHECK(!c.triggerClicked[1] && !c.triggerDown[1] && c.triggerDown[0]);
+        poll(true);CHECK(!c.triggerDown[1]);
+        samples.clear();poll(true);setInput(rt);poll(true);
+        CHECK(c.triggerClicked[1] && c.triggerDown[1]);
+        samples.clear();poll(true);
+        auto hold=[&](){
+            setInput(face?"right/input/b/click":"right/input/menu/click");
+            if(face)setInput("right/input/a/click");
+            if(!simple){
+                setInput(touch?"right/input/squeeze/value":face?"right/input/squeeze/force":"right/input/squeeze/click");
+                setInput(vive?"right/input/trackpad":"right/input/thumbstick",.87f,.1f);
+                if(vive)setInput("right/input/trackpad/touch");
+            }
+        };
+        hold();poll(true);CHECK(c.buttonBDown[1]);
+        if(!simple)CHECK(c.handGrip[1]);
+        inactiveHand=c.handPath[1];poll(true);
+        inactiveHand=XR_NULL_PATH;poll(true);poll(true);
+        CHECK(!c.buttonBDown[1] && !c.buttonAClicked[1] && !c.handGrip[1] && !c.thumbstick[1].x);
+        samples.clear();poll(true);hold();poll(true);
+        CHECK(c.buttonBDown[1] && (simple || c.handGrip[1]));
+        samples.clear();poll(true);
         printf("PASS %s (%zu bindings)\n",id,bindings.size());
     }
-    puts("PASS all 5 simulated profiles");
+    vrTracking=VrTracking{};
+    puts("PASS all 5 simulated profiles including held inputs across disconnect and independent other hand");
+    {
+        FrameControls routes;
+        routes.configured=true;routes.keys[12]=VK_ESCAPE;routes.keys[13]=VK_RETURN;
+        PvrFrameInput f{};
+        f.buttons=(1<<12)|(1<<13);
+        routes.apply(f,nullptr,true,false,true,true);CHECK(routes.cancelTable);
+        routes.apply(f,nullptr,true,false,true,false);CHECK(!routes.cancelTable);
+        f.buttons=0;routes.apply(f,nullptr,true,false,true,false);
+        f.buttons=(1<<12)|(1<<15);
+        routes.apply(f,nullptr,true,false,true,false);CHECK(routes.cancelTable);
+        routes.reset();CHECK(!routes.cancelTable);
+        puts("PASS held prop consumes back edge and simultaneous grip shortcuts");
+    }
     HANDLE map=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(PvrFrameInput),PVR_FRAME_NAME);
     CHECK(map);
     auto* f=(PvrFrameInput*)MapViewOfFile(map,FILE_MAP_WRITE,0,0,sizeof(PvrFrameInput));
