@@ -12,6 +12,7 @@ struct GloveDraw {
     ID3D11PixelShader* ps=nullptr;
     ID3D11Buffer* constants=nullptr;
     ID3D11DepthStencilView* depth=nullptr;
+    UINT depthW=0,depthH=0;
     ID3D11RasterizerState* raster=nullptr;
     bool tried=false;
     void release(){
@@ -21,7 +22,7 @@ struct GloveDraw {
         *this=GloveDraw{};
     }
     bool init(ID3D11Device* device,UINT w,UINT h){
-        if(tried)return depth!=nullptr;
+        if(tried)return raster && ensureDepth(device,w,h);
         tried=true;
         if(!suit.init(device)){LogLine("[tailor] initialization failed");return false;}
         const char* shader=R"(
@@ -68,13 +69,21 @@ float4 pixel(V i):SV_Target{
         if(FAILED(device->CreateBuffer(&cb,nullptr,&constants)))return false;
         D3D11_RASTERIZER_DESC rs={};rs.FillMode=D3D11_FILL_SOLID;rs.CullMode=D3D11_CULL_NONE;rs.DepthClipEnable=TRUE;
         if(FAILED(device->CreateRasterizerState(&rs,&raster)))return false;
+        return ensureDepth(device,w,h);
+    }
+    bool ensureDepth(ID3D11Device* device,UINT w,UINT h){
+        if(depth && depthW==w && depthH==h)return true;
         D3D11_TEXTURE2D_DESC td={};td.Width=w;td.Height=h;td.MipLevels=td.ArraySize=td.SampleDesc.Count=1;
         td.Format=DXGI_FORMAT_D16_UNORM;td.BindFlags=D3D11_BIND_DEPTH_STENCIL;
         ID3D11Texture2D* texture=nullptr;
         if(FAILED(device->CreateTexture2D(&td,nullptr,&texture)))return false;
-        hr=device->CreateDepthStencilView(texture,nullptr,&depth);
+        ID3D11DepthStencilView* next=nullptr;
+        auto hr=device->CreateDepthStencilView(texture,nullptr,&next);
         texture->Release();
-        return SUCCEEDED(hr);
+        if(FAILED(hr))return false;
+        if(depth)depth->Release();
+        depth=next;depthW=w;depthH=h;
+        return true;
     }
     void ring(RoomPoint c,RoomPoint x,RoomPoint y,float m,RoomPoint normal={},bool end=false){
         if(count>=128)return;

@@ -2,16 +2,19 @@
 #include <math.h>
 #include <initializer_list>
 
+enum WorldRay : LONG { RayOff=0, RayGlass=1, RayInspect=2, RayPickup=3 };
+inline bool selectionRay(LONG kind){return kind==RayGlass || kind==RayPickup;}
+enum CheckPage : BYTE { NoCheck=0, CheckStatus=1, CheckHand=2 };
 // Unused area of the 4096-byte head mapping. Each LONG has exactly one writer.
 struct SpatialControl {
     volatile LONG screen; // active viewport widget
     volatile LONG center;
     volatile LONG status;  // game -> presenter
-    volatile LONG supported;
-    volatile LONG seq,enabled;
+    volatile LONG supported; // WorldRay requested by the game
+    volatile LONG seq,enabled; // WorldRay actually drawn by the presenter
     ULONGLONG time;
     float hand[3],dir[3]; // head-local OpenXR metres
-    volatile LONG hovered,stickTime; // helper confirms a glass via the native selector
+    volatile LONG hovered,stickTime; // helper confirms a registered world target
 };
 static_assert(offsetof(SpatialControl,hovered)==56 && sizeof(SpatialControl)==64,"cup helper ABI");
 inline SpatialControl* spatialControl(void* base) {
@@ -46,7 +49,7 @@ inline bool readHand(const SpatialControl* c,RoomPoint& hand,RoomPoint& dir,ULON
     if(!c || !c->supported) return false;
     LONG n=c->seq;
     MemoryBarrier();
-    if((n&1)||!c->enabled || now-c->time>120) return false;
+    if((n&1)||!c->enabled || c->enabled!=c->supported || now-c->time>120) return false;
     hand={c->hand[0],c->hand[1],c->hand[2]};
     dir={c->dir[0],c->dir[1],c->dir[2]};
     MemoryBarrier();
@@ -207,6 +210,7 @@ struct UiRect {
     unsigned id;
     bool contains(float u,float v)const{return u>=l && u<r && v>=t && v<b;}
 };
+enum SkillFlags : BYTE { SkillActive=1, SkillBack=2, SkillSkip=4 };
 struct UiLayout {
     unsigned count;
     UiRect buttons[44];
@@ -222,9 +226,14 @@ struct UiLayout {
     float duelX,duelY;
     bool battle,cardPage,exploring;
     BYTE handPage; // one-based, zero until the active slot is verified
+    unsigned handButton;
+    CheckPage checkPage;
+    bool itemPage;
+    BYTE skill,story;
+    bool isCheck(unsigned id)const{return id && (id==statusButton || id==handButton);}
     bool isChoice(unsigned id)const{return id && (id==choice[0] || id==choice[1]);}
     bool deliberate(const UiRect* a)const{
-        return a && (isChoice(a->id) || a->id==duel || a->id==statusButton || card[a-buttons]);
+        return a && (skill || itemPage || isChoice(a->id) || a->id==duel || isCheck(a->id) || card[a-buttons]);
     }
     void addCard(float x,float y,float w,float h,float angle,float aspect,unsigned id,bool focused){
         if(count>=44 || !(x>0 && x<1 && y>0 && y<1 && w>.015f && w<.36f && h>.03f && h<.7f &&
@@ -263,6 +272,9 @@ struct UiLayout {
         buttons[count++]={l,t,r,b,id};
     }
     const UiRect* hit(float u,float v)const{
+        // The raised right choice is inserted at index 0 and overlaps the HUD.
+        if(statusButton || handButton)for(unsigned i=0;i<count;i++)
+            if(isCheck(buttons[i].id) && buttons[i].contains(u,v))return &buttons[i];
         const UiRect* best=nullptr;
         const UiRect* pick=nullptr;float score=1e8f;
         for(unsigned i=0;i<count;i++){
@@ -275,7 +287,6 @@ struct UiLayout {
                 if(fabsf(x)<=1 && fabsf(y)<=1 && x*x+y*y<score){score=x*x+y*y;pick=&a;}
                 continue;
             }
-            if(a.id==statusButton && a.contains(u,v))return &a;
             if((a.id==choice[0] || a.id==choice[1]) && a.contains(u,v))return &a;
             if(a.contains(u,v) && (!best || (a.r-a.l)*(a.b-a.t)<(best->r-best->l)*(best->b-best->t)))best=&a;
         }
@@ -321,6 +332,16 @@ struct UiLayout {
         grouped=true;
     }
     void arrange(){
+        if(skill){
+            // Fixed slots: losing Back must not move Skip under a resting finger.
+            memset(panels,0,sizeof(panels));
+            unsigned i=0;
+            for(int j=0;j<2 && i<count;j++)if(skill & (j?SkillSkip:SkillBack)){
+                auto a=buttons[i++];
+                panels[j]={a.l,a.t,a.r,a.b,j?.087f:-.087f,-.156f,.48f,.15f,0};
+            }
+            return;
+        }
         if(fullPage){groupBody();return;}
         // Keep both the normal subtitle and the lower pre-round line intact.
         // The pre-round text starts at y=385 and two lines extend beyond
@@ -354,6 +375,7 @@ struct UiLayout {
 struct PanelHold {
     ULONGLONG pageUntil=0,bodyUntil=0;
     void apply(UiLayout& ui,ULONGLONG now){
+        if(ui.skill){pageUntil=bodyUntil=0;return;}
         const int n=ui.activeCount();
         if(n==1)pageUntil=now+160;
         if(n<=2)bodyUntil=now+160;
@@ -475,6 +497,9 @@ struct UiMailbox{
 static_assert(offsetof(UiMailbox,layout)==16 && sizeof(UiRect)==20,"Python widget ABI");
 static_assert(offsetof(UiMailbox,layout)+offsetof(UiLayout,choice)==1128,"choice identity ABI");
 static_assert(offsetof(UiMailbox,layout)+offsetof(UiLayout,duel)==1136 && offsetof(UiLayout,card)==1132,"card helper ABI");
+static_assert(offsetof(UiMailbox,layout)+offsetof(UiLayout,handButton)==1208 &&
+              offsetof(UiMailbox,layout)+offsetof(UiLayout,checkPage)==1212,"check page ABI");
+static_assert(offsetof(UiMailbox,layout)+offsetof(UiLayout,story)==1215,"story screen ABI");
 struct UiPointer{volatile LONG seq;unsigned id;float u,v;ULONGLONG tick;};
 static_assert(sizeof(UiMailbox)<=1216 && sizeof(UiPointer)==24,"UI mapping");
 inline UiMailbox* gameUI(SpatialControl* c){return (UiMailbox*)((BYTE*)c+256);}
@@ -487,19 +512,26 @@ inline volatile LONG* desktopState(SpatialControl* c){return (volatile LONG*)((B
 // The Draw thread owns this snapshot. No game pointer crosses the process boundary.
 struct GlassSample {
     DWORD count,selected,mode;
+    bool pickup,componentHit;
+    WorldRay ray()const{return !count?RayOff:pickup?RayPickup:RayGlass;}
 };
 struct GlassMailbox {
     volatile LONG seq;
     DWORD pid;
     ULONGLONG tick;
     GlassSample value;
+    ULONGLONG since;
     void send(GlassSample v,ULONGLONG now){
         InterlockedIncrement(&seq);
+        // A second selection may open and close between two helper polls.
+        if(!v.count)since=0;
+        else if(!since || value.ray()!=v.ray() || value.count!=v.count)since=now;
         pid=GetCurrentProcessId();tick=now;value=v;
         InterlockedIncrement(&seq);
     }
 };
-static_assert(offsetof(GlassMailbox,value)==16 && sizeof(GlassMailbox)==32,"glass helper ABI");
+static_assert(offsetof(GlassMailbox,value)==16 && offsetof(GlassMailbox,since)==32 &&
+              offsetof(GlassSample,pickup)==12 && sizeof(GlassMailbox)==40,"selection helper ABI");
 static_assert(3856+sizeof(GlassMailbox)<=4096,"head mapping bounds");
 inline GlassMailbox* glassMailbox(void* base){return (GlassMailbox*)((BYTE*)base+3856);}
 struct UiHit{

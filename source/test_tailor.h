@@ -11,14 +11,15 @@ static void testTailor(ID3D11Device* dev,ID3D11DeviceContext* ctx){
     assert(SUCCEEDED(dev->CreateTexture2D(&d,nullptr,&cpu)));
     D3D11_VIEWPORT vp={0,0,float(w),float(h),0,1};
     ctx->RSSetViewports(1,&vp);
-    struct Result{int white,shadow,black,coat,red,pink,outline;double sum;};
-    auto shot=[&](float offset,bool srgb,const char* out){
+    struct Result{int white,shadow,black,coat,red,pink,outline,clear;double sum;};
+    auto shot=[&](float offset,bool srgb,const char* out,bool transparent=false){
         D3D11_RENDER_TARGET_VIEW_DESC desc={};
         desc.Format=srgb?DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:DXGI_FORMAT_R8G8B8A8_UNORM;
         desc.ViewDimension=D3D11_RTV_DIMENSION_TEXTURE2D;
         ID3D11RenderTargetView* rtv=nullptr;
         assert(SUCCEEDED(dev->CreateRenderTargetView(tex,&desc,&rtv)));
         float color[]={.31f,.08f,.18f,1};
+        if(transparent)memset(color,0,sizeof(color));
         ctx->ClearRenderTargetView(rtv,color);
         float fov[]={-atanf(.54f),atanf(.54f),atanf(.3375f),-atanf(.3375f)},eye[]={offset,0,0};
         gloves.draw(dev,ctx,rtv,w,h,fov,eye);
@@ -31,6 +32,7 @@ static void testTailor(ID3D11Device* dev,ID3D11DeviceContext* ctx){
         for(UINT y=0;y<h;y++){
             BYTE* p=(BYTE*)m.pData+y*m.RowPitch;
             for(UINT x=0;x<w;x++,p+=4){
+                if(!p[3]){++r.clear;continue;}
                 auto match=[&](int a,int b,int c){
                     return abs(int(p[0])-a)<=2 && abs(int(p[1])-b)<=2 && abs(int(p[2])-c)<=2;
                 };
@@ -74,6 +76,12 @@ static void testTailor(ID3D11Device* dev,ID3D11DeviceContext* ctx){
     auto left=shot(-.032f,false,nullptr),right=shot(.032f,false,nullptr);
     double shift=left.sum/(left.white+left.shadow)-right.sum/(right.white+right.shadow);
     assert(shift>160 && shift<270);
+    gloves.beam({.07f,-.04f,-.38f},{.35f,.18f,-1.10f});
+    for(float eye:{-.032f,.032f}){
+        auto overlay=shot(eye,true,nullptr,true);
+        assert(overlay.white>20000 && overlay.coat>8000 && overlay.pink>70 && overlay.clear>500000);
+    }
+    puts("PASS isolated glove pass: gloves, sleeve, pink ray and clear background in each eye");
     pose(true);
     auto curled=shot(0,false,"grip.ppm");
     assert(curled.white+curled.shadow<(center.white+center.shadow)*.94);

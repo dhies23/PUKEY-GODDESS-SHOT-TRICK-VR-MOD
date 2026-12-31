@@ -70,7 +70,7 @@ REANCHOR = os.path.join(ROOT, "panel_reanchor")
 TIMELINE = os.path.join(OUT, "boot_timeline.txt")
 
 NO_WINDOW = 0x08000000          # CREATE_NO_WINDOW, so no console flashes up
-VERSION = "0.7.3.2 Universal VR"
+VERSION = "0.7.5.1 Universal VR"
 
 
 # ---------------------------------------------------------------------------

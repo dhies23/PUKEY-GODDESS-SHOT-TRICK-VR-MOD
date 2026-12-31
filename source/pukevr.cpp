@@ -246,8 +246,10 @@ static const char* const SLOT_NAME[VT_COUNT] =
 
 static volatile LONG g_calls[VT_COUNT];
 static volatile LONG g_frames = 0;
-static volatile LONG g_film=0, g_movieSignal=0;
+static volatile LONG g_film=0, g_movieSignal=0, g_skill=0;
+static std::atomic<uintptr_t> g_frameTexture{0};
 static bool g_knownCinema=false,g_cupSupport=false;
+static CursorOwner g_cursorOwner={};
 static volatile LONG g_stereoOn = 0;
 static volatile LONG g_hudDup = 0;
 static void* g_base = NULL;
@@ -1276,34 +1278,47 @@ static void detour_Draw(void* self, void* viewport, void* canvas)
         static ScreenKind screen=Normal;
         static int selectorIndex=-1;
         static bool modal=false;
+        static CheckPage checking=NoCheck;
         ULONGLONG now=GetTickCount64();
         if(g_knownCinema && now>=nextScan){
             nextScan=now+(screen==Match?45:90);
             UiLayout options={};
-            ScreenKind current=scanScreens((BYTE*)g_base,*g_build,&options,(float)g_fullW,(float)g_fullH,&selectorIndex);
+            uintptr_t frameTexture=0;
+            ScreenKind current=scanScreens((BYTE*)g_base,*g_build,&options,(float)g_fullW,(float)g_fullH,&selectorIndex,&frameTexture);
+            if(g_frameTexture.exchange(frameTexture)!=frameTexture)
+                logf("[frame] T_MainGame_RunSkillFrame loaded=%d",frameTexture!=0);
             // A conversation can use the board renderer without being a battle.
             options.battle=battlePanel(current,options,play);
             static int lastBoard=-1;
-            int boardState=options.battle | (options.exploring<<1);
+            int boardState=int(options.battle) | (options.exploring<<1);
             if(lastBoard!=boardState){
                 lastBoard=boardState;
                 logf("[board] battle=%u search=%u viewport=%d",options.battle,options.exploring,current);
             }
-            modal=options.fullPage && options.count;
+            if(checking!=options.checkPage){
+                checking=options.checkPage;
+                logf("[check] page=%s buttons=%u world=%d",checking==CheckStatus?"status":checking==CheckHand?"hand":"closed",
+                     options.count,g_cupSupport);
+            }
+            if(g_skill!=options.skill){
+                g_skill=options.skill;
+                logf("[skill] active=%d back=%d skip=%d",!!g_skill,!!(g_skill&SkillBack),!!(g_skill&SkillSkip));
+            }
+            modal=checking || options.skill || options.itemPage || (options.fullPage && options.count);
             if(current!=Match && screenForControls(current,options,play)==Match){
                 current=Match;options.fullPage=true;
             }
-            if(current==Match || (current==Normal && !play)){
+            if(current==Match || storyScreen(current) || (current==Normal && !play)){
                 if(current==Match)options.arrange();
                 gameUI(c)->send(options,now);
                 static ULONGLONG cardLog=0;
                 static unsigned lastRaised=0;
-                if((options.cardPage || options.statusButton) && (now>=cardLog || lastRaised!=options.raised)){
+                if((options.cardPage || options.statusButton || options.handButton) && (now>=cardLog || lastRaised!=options.raised)){
                     cardLog=now+1500;lastRaised=options.raised;
-                    logf("[cards] page=%u battle=%u duel=%u status=%u raised=%u slot=%d",options.cardPage,options.battle,options.duel,options.statusButton,options.raised,int(options.handPage)-1);
+                    logf("[cards] page=%u battle=%u duel=%u status=%u raised=%u slot=%d handCheck=%u",options.cardPage,options.battle,options.duel,options.statusButton,options.raised,int(options.handPage)-1,options.handButton);
                     for(unsigned i=0;i<options.count;i++){
                         auto& a=options.buttons[i];
-                        if(options.card[i] || a.id==options.duel || a.id==options.statusButton)
+                        if(options.card[i] || a.id==options.duel || options.isCheck(a.id))
                             logf("[cards] id=%u angle=%d uv=%.3f,%.3f..%.3f,%.3f",a.id,options.card[i]?int(options.card[i])-90:0,a.l,a.t,a.r,a.b);
                     }
                 }
@@ -1336,9 +1351,20 @@ static void detour_Draw(void* self, void* viewport, void* canvas)
         c->status=film;
         const bool allowSelection=g_cupSupport && play && !film && !modal &&
             !useTheatre(screen) && screen!=PlayerAnimation;
-        auto glasses=allowSelection?sampleSelector((BYTE*)g_base,*g_build,selectorIndex):GlassSample{};
-        glassMailbox(base)->send(glasses,now);
-        c->supported=glasses.count!=0;
+        auto bus=touchBus(c);
+        auto mailbox=glassMailbox(base);
+        const bool traced=allowSelection && selectionRay(c->enabled) && c->enabled==c->supported &&
+            bus->rayTime>bus->raySince && bus->rayTime>mailbox->since && now-bus->rayTime<100;
+        auto actor=traced?g_cursorOwner.actor((BYTE*)g_base,*g_build):nullptr;
+        auto glasses=allowSelection?sampleSelector((BYTE*)g_base,*g_build,selectorIndex,actor):GlassSample{};
+        auto prior=mailbox->value;
+        if(prior.ray()!=glasses.ray() || prior.count!=glasses.count || prior.mode!=glasses.mode ||
+           prior.selected!=glasses.selected || prior.componentHit!=glasses.componentHit)
+            logf("[selection] kind=%ld count=%u mode=%u target=%u component=%d",long(glasses.ray()),
+                 glasses.count,glasses.mode,glasses.selected,glasses.componentHit);
+        mailbox->send(glasses,now);
+        const bool inspect=g_cupSupport && play && !film && screen==Match && checking==CheckStatus;
+        c->supported=inspect?RayInspect:glasses.ray();
         // The headset deliberately waits for camera motion to settle. The
         // monitor must mask the SBS scene during that wait as well.
         *desktopState(c)=monitorMode(g_stereoOn!=0,play,g_hudDup!=0,film,screen,cameraAway());
@@ -1432,7 +1458,7 @@ static BYTE* alloc_near(void* target, SIZE_T size)
     return NULL;
 }
 
-// Only the cursor hit-test used by the glass selector. Every unrelated
+// Only the cursor hit-test used for registered selections or BP_Drink hover. Every unrelated
 // query uses the original deprojection and never consumes a controller pose.
 using CursorProject=bool (*)(void*,const void*,FVec3*,FVec3*);
 static CursorProject nativeProject;
@@ -1453,6 +1479,7 @@ static bool glassProject(void* pc,const void* xy,FVec3* source,FVec3* direction)
         if(_finite(v.X)&&_finite(v.Y)&&_finite(v.Z)&&_finite(pos.X)&&_finite(pos.Y)&&_finite(pos.Z)){
             *source={pos.X+100*offset.X,pos.Y+100*offset.Y,pos.Z+100*offset.Z};
             *direction=v;
+            if(g_build && selectionRay(room->enabled))g_cursorOwner.observe((BYTE*)g_base,*g_build,(BYTE*)pc);
             touchBus(room)->rayTime=GetTickCount64();
             return true;
         }
@@ -1712,6 +1739,47 @@ static void* sf_take(unsigned char** p, unsigned char* end, size_t n)
     return r;
 }
 
+static_assert(offsetof(SF_Batch,resource)==64,"Slate shader resource offset");
+// In Shipping, FSlateBaseUTextureResource::TextureObject follows the
+// FSlateShaderResource vptr. No texture or widget is modified.
+static bool sf_frame_batch(const SF_Batch& batch,uintptr_t texture){
+    if(!texture || !batch.resource || batch.custom || batch.instance)return false;
+    uintptr_t identity=0;
+    memcpy(&identity,(const BYTE*)batch.resource+sizeof(void*),sizeof(identity));
+    return identity==texture;
+}
+
+// Detach just the frame batches before choosing the native, stereo or fallback
+// path. Preserve indices, layer ranges, and the lifetime of deferred RDG data.
+static int sf_remove_frame(const void*& batchView,int& first,uintptr_t texture){
+    if(!texture || !batchView || first<0)return 0;
+    __try{
+        auto src=(const SF_View*)batchView;
+        if(!src->data || src->num<=0 || src->num>SF_MAX_BATCH)return 0;
+        SF_View* view=nullptr;
+        SF_Batch* copy=nullptr;
+        int head=first,prev=-1,removed=0,visited=0;
+        for(int i=first;i>=0;i=src->data[i].next){
+            if(i>=src->num || ++visited>src->num)return 0;
+            auto& b=src->data[i];
+            if(!sf_frame_batch(b,texture)){prev=i;continue;}
+            if(!copy){
+                static_assert(sizeof(SF_View)+sizeof(SF_Batch)*SF_MAX_BATCH<=SF_SLOT_BYTES,"frame list");
+                view=(SF_View*)sf_slot_begin();
+                if(!view)return 0;
+                copy=(SF_Batch*)(view+1);
+                memcpy(copy,src->data,sizeof(SF_Batch)*src->num);
+                *view={copy,src->num,0};
+            }
+            if(prev<0)head=b.next;
+            else copy[prev].next=b.next;
+            ++removed;
+        }
+        if(removed){batchView=view;first=head;}
+        return removed;
+    }__except(EXCEPTION_EXECUTE_HANDLER){return 0;}
+}
+
 static void sf_zone_affine(SF_Zone* z, float sx, float sy, float dx, float dy)
 {
     SF_V2* v[4] = { &z->tl, &z->tr, &z->bl, &z->br };
@@ -1781,7 +1849,7 @@ static bool independent_panels(const SF_View* view,int first,const UiLayout& ui,
 
 static void fit_panels(UiLayout& ui,const SF_View* view,int first,int w,int h)
 {
-    if(ui.activeCount()<=1)return;
+    if(ui.skill || ui.activeCount()<=1)return;
     if(!ui.grouped){
         if(independent_panels(view,first,ui,w,h))return;
         ui.groupBody();
@@ -1798,12 +1866,12 @@ static void fit_panels(UiLayout& ui,const SF_View* view,int first,int w,int h)
 // sx/sy/tx/ty: the same NDC affine the matrix got, used to move the clip zones
 static int sf_build_eye(const void* in, const void* viewPtr, int firstBatch,
                         float sx, float sy, float tx, float ty,
-                        int w, int h, int secondEye, void** outIn, void** outView,const BoardEye* board,const Tile* tile=nullptr,int* start=nullptr)
+                        int w, int h, int secondEye, void** outIn, void** outView,const BoardEye* board,const Tile* tile=nullptr,int* start=nullptr,bool keyOnly=false)
 {
-    if (!in || !viewPtr || !outIn || !outView) return 0;
+    if (!in || !viewPtr || !outIn || !outView || (keyOnly && (!tile || !board || !start))) return 0;
     SF_View view;
     memcpy(&view, viewPtr, sizeof(view));
-    if (view.num < 1 || view.num > SF_MAX_BATCH) return 0;
+    if (!view.data || view.num < 1 || view.num > SF_MAX_BATCH) return 0;
     if (firstBatch < 0 || firstBatch >= view.num) return 0;
 
     const float dx = (1.0f - sx + tx) * (float)w * 0.5f;
@@ -1847,6 +1915,10 @@ static int sf_build_eye(const void* in, const void* viewPtr, int firstBatch,
         if (i >= view.num || seen[i]) return 0;
         seen[i] = 1;
         SF_Batch& b = batches[i];
+        // A blur is a post-process, not an ordinary quad constrained by our
+        // scissor. Neither native key uses a custom drawer or stencil mask.
+        if(keyOnly && (b.custom || b.instance || b.shaderType==5 || b.shaderType==6 ||
+                       b.shaderType>10 || (b.clip && b.clip->stencil.num))){i=b.next;continue;}
         if (b.nv < 0 || b.ni < 0 || b.nv > 1000000 || b.ni > 1000000) return 0;
         if (b.custom || b.instance || b.shaderType > 10)
         {
@@ -1964,6 +2036,18 @@ static void detour_SlatePass(void* gb, const void* policy, const void* inputs,
 
     read_dup_experiments();
 
+    auto room=active_room();
+    if(in && room && g_stereoOn && !storyScreen((ScreenKind)room->screen)){
+        int removed=sf_remove_frame(batchView,firstBatch,g_frameTexture.load());
+        if(removed){
+            static LONG previous=-1;
+            const LONG screen=room->screen;
+            if(InterlockedExchange(&previous,screen)!=screen)
+                logf("[frame] suppressed=%d screen=%ld skill=%ld",removed,screen,g_skill);
+            if(firstBatch<0)return;
+        }
+    }
+
     if (g_dupOnce)                    // experiment: no duplication at all
     {
         g_origSlatePass(gb, policy, inputs, batchView, firstBatch, layerRange);
@@ -2025,7 +2109,6 @@ static void detour_SlatePass(void* gb, const void* policy, const void* inputs,
     static LONG lastCenter=-1;
     PvrAppliedPose pose={};
     bool film=g_film!=0;
-    auto room=active_room();
     LONG serial=room?room->center:0;
     if(film || serial!=lastCenter) {panel.valid=false;lastCenter=serial;}
     bool spatial=!film && g_hudDepthM>.05 && g_ap && pvr_ap_read(g_ap,&pose) &&
@@ -2059,6 +2142,8 @@ static void detour_SlatePass(void* gb, const void* policy, const void* inputs,
     else if(previousTick && uiNow>=previousTick && uiNow-previousTick<250)ui=previousUI;
     else previousTick=0;
     const bool matchFrame=previousTick!=0;
+    // No full HUD fallback during skill fades or lost tracking.
+    if(!film && g_skill && (!matchFrame || !ui.skill))return;
     if(matchFrame){
         if(ui.battle){
             touchBus(room)->offset(serial,shift,&angles);
@@ -2167,7 +2252,7 @@ static void detour_SlatePass(void* gb, const void* policy, const void* inputs,
                 memcpy(copy,in,SPI_SIZE);
                 ui.panels[j].project(board,m);
                 split=sf_build_eye(copy,batchView,firstBatch,0,0,0,0,(int)fullW,(int)fullH,
-                    e,&passes[j],&lists[j],&board,&ui.panels[j],&starts[j])!=0;
+                    e,&passes[j],&lists[j],&board,&ui.panels[j],&starts[j],ui.skill!=0)!=0;
                 if(passes[j])visibleEye[e]=true;
             }
             visibleEye[e]=visibleEye[e] && split;
@@ -2179,6 +2264,7 @@ static void detour_SlatePass(void* gb, const void* policy, const void* inputs,
                     auto shown=shownUI(room);
                     if(!bus->layoutTime || bus->aspect!=(float)aspect ||
                        memcmp(&bus->anchor,&anchor,sizeof(anchor)) ||
+                       shown->layout.checkPage!=ui.checkPage ||
                        memcmp(shown->layout.panels,ui.panels,sizeof(ui.panels)))++bus->geometry;
                     shown->send(ui,GetTickCount64());
                 }
@@ -2186,6 +2272,7 @@ static void detour_SlatePass(void* gb, const void* policy, const void* inputs,
                 bus->layoutTime=interactive?GetTickCount64():0;
                 InterlockedIncrement(&bus->layoutSeq);
             }
+            if(ui.skill && !split)continue;
             if(split){
                 sx_eyes[e]=sx_scale;
                 static LONG reported=0;

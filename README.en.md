@@ -1,16 +1,30 @@
-# PukeVR 0.7.3.2 ResourceVR for 《酒鬼女神的酒诡》
+# PukeVR 0.7.5.1 ResourceVR for 《酒鬼女神的酒诡》
 
 [简体中文](README.md) · **English**
 
 [0.6.3 base archive for developers](https://github.com/dhies23/PukeVR/releases/download/v0.6.3/PukeVR-0.6.3-Universal-VR.zip) · [Release notes and SHA-256 checksum](https://github.com/dhies23/PukeVR/releases/tag/v0.6.3)
 
-PukeVR is an unofficial PC VR mod. Install the game separately. Use the locally packaged 0.7.3.2 ResourceVR ZIP. GitHub's automatic source archives are for developers.
+PukeVR is an unofficial PC VR mod. Install the game separately. Use the locally packaged 0.7.5.1 ResourceVR ZIP. GitHub's automatic source archives are for developers.
 
 ## Match interaction
 
+During item use, only the available Back (left) and Skip (right) buttons remain, without the gray panel or drag handle. Tap or aim and pull the trigger about 48 cm ahead and 16 cm below eye level. Each button keeps its position when the other disappears. Pickup dialogs are separate.
+
+The shared ornamental frame is filtered independently of item animation detection, including glass selection with only Back visible. In `log/pukevr.log`, `[frame] ... loaded=1` identifies the texture and `[frame] suppressed=` confirms matching draws were removed.
+
+Story and ending scenes retain the game's frame without an extra gray rim. The picture sits 1.40 m ahead, 1.76 m wide and 7 cm below eye level. Use the launcher's panel recenter command to reposition it. Aim at Skip when the story offers it. Endings without a Skip button retain native controls. See `[skill]` in `log/pukevr.log` and `[story]` in `log/xr_present.log`.
+
+For a two-glass selection, release the trigger after the first glass. Aim at another available glass, wait for the white core of the pink beam and pull again. Holding the trigger does not confirm the next target.
+
+When the gold or silver key or goddess fragment drops, wait for it to land, aim at the object and pull once per item. For an item information dialog, release the trigger and aim at OK or tap it with your index finger. Display items in ordinary exploration do not activate the pickup beam.
+
+In `log/pukevr.log`, `[selection] kind=1` means glass and `kind=3` means pickup. `component=1` indicates a registered target identified from the cursor hit. `delivered=True` in `log/pukevr_pad.log` means the click was sent, not that the game accepted it.
+
 Aim at a card. Pink corners follow its tilt. A short pause (65 ms) requests a preview without playing the card. Press the trigger or right A to confirm, or tap directly with either index finger. Duel and Check Status also accept touch and pointer input. The game still decides which cards can be played or discarded. The status page blocks underlying cards.
 
-Touch a hand-shaped choice with either index finger, or aim and press the trigger or right A. Pause briefly (55 ms) when sliding in from the side. Withdraw about 5 cm to rearm. The helper uses native menu navigation and sends a single confirmation only when it detects focus on the intended side. If the page changes or focus cannot be verified, release and try again. Rerolling can spend in-game coins.
+Tap Check Hand or Check Status, or aim and pull a trigger. Availability depends on the game phase and cards held. In Check Status, move the pink ray away from Back and point at a bottle to see its details. No click is needed. A light pull on the other trigger switches hands. After stick input, center it for about 0.6 seconds. Use Back to leave and release the trigger before selecting a glass.
+
+After closing coin or question-mark help, release the trigger. Touch either hand-shaped choice with your index finger or aim and press the trigger or right A. No manual stick step is needed. If neither hand is raised, the helper attempts to recover native focus before confirming the intended side once. Release and try again if the page changes or focus cannot be verified. Rerolling can spend in-game coins. See `choice recovery` and `space_sent` in `log/pukevr_pad.log` for diagnostics.
 
 The white bar appears only during matches and card selection. Point at it or reach for it. When it turns pink, hold that trigger to move the panel in three dimensions. Turn your wrist left or right (up to 70 degrees), or tilt it up or down (up to 40 degrees). The panel stays level. Release to place. While dragging, the bar turns wine red with a white stripe and other selections pause. The launcher's recenter command resets position and orientation.
 
@@ -32,7 +46,9 @@ Controller poses drive the hands. Trigger and grip data approximate finger movem
 
 ## Using the right stick
 
-- **Main menu**. Tilt the right stick to navigate. Center it before the next selection. Press right A to confirm or use the right grip if there is no A button. Pull a trigger to point and click.
+- **Main menu**. The UI starts 1.10 m ahead of your head and is 1.28 m wide. This does not move the scene camera. Recenter from the launcher after settling into your seat. Tracked controllers show gloved hands. Aim the pink ray and pull a trigger to click. Alternatively, tilt the right stick to navigate and center it before the next selection. Press right A to confirm or use the right grip if there is no A button.
+- **Stereo check**. With both hands in view, each eye should see two gloves and one pointer. The menu combines the background, UI, gloves and pointer in a single stereo projection. Check `log/xr_present.log` for `[menu] hands=3 ray=1 stereo=merged views=2 layers=1` while aiming.
+- **Menu detail**. The tracked menu uses a higher resolution stereo target when supported. Check `[menu] sharp per eye` in `log/xr_present.log` for actual dimensions or `[menu] sharp unavailable` for fallback. Gameplay releases this target and keeps its original render size.
 - **In game**. Move with the left stick and turn or look up and down with the right stick.
 - **Cup selection**. The right stick navigates when the foreground game shows the system cursor or the helper detects cup selection. Center the stick after leaving selection to resume looking around. No modifier is required.
 - **If detection fails**. Custom menus with a hidden cursor may go undetected depending on the game version. Use the keyboard arrow keys or create an empty file named `right_stick_nav` beside the launcher to force navigation. This disables right-stick camera control until you remove the file.

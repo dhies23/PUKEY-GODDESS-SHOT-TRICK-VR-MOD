@@ -2,9 +2,13 @@
 import ctypes as c
 import struct
 import time
+from typing import NamedTuple
 import win32api, win32gui, win32process, win32event, atexit
 
-
+RAY_GLASS, RAY_INSPECT, RAY_PICKUP = 1, 2, 3
+CHECK_STATUS = 1
+CHECK_BUTTONS = ('status','hand-check')
+COMIC, MATCH = 2, 7
 
 def choice_bounds(room,ident):
     # UiMailbox::layout.choice identifies the hand independently of its position.
@@ -19,7 +23,7 @@ def choice_bounds(room,ident):
         if key and key in ids:sides[ids.index(key)]=(l,t,r,b)
     side=ids.index(ident)
     if not sides[side] or c.c_uint32.from_address(table).value!=seq:return None
-    return side,sides[side],sides[1-side]
+    return side,sides[side],sides[1-side],ids
 
 
 def hand_target(room,ident):
@@ -27,15 +31,16 @@ def hand_target(room,ident):
     seq,_,_,count=struct.unpack('<IIQI',c.string_at(table,20))
     if not ident or seq&1 or count>44:return None
     duel,status,raised=struct.unpack('<III',c.string_at(table+1136,12))
+    hand=c.c_uint32.from_address(table+1208).value
     cards=c.string_at(table+1148,count)
-    if ident not in (duel,status) and not any(cards):return None
+    if ident not in (duel,status,hand) and not any(cards):return None
     order=[]
     target=None
     for i in range(count):
         l,t,r,b,key=struct.unpack('<ffffI',c.string_at(table+20+20*i,20))
         if cards[i]:order.append((l+r,key))
-        if key==ident and (cards[i] or key in (duel,status)):
-            kind='card' if cards[i] else 'duel' if key==duel else 'status'
+        if key==ident and (cards[i] or key in (duel,status,hand)):
+            kind='card' if cards[i] else 'duel' if key==duel else 'hand-check' if key==hand else 'status'
             target=kind,(l,t,r,b)
     if not target:return None
     kind,(l,t,r,b)=target
@@ -72,7 +77,13 @@ def navigate_hand(p,window,room,ident,target,valid):
             if not a or a[3]!=previous or time.monotonic()>=end:return a
     a=current()
     if not a:return False
-    if kind=='status':return panel_click(window,*point,valid)
+    if kind in CHECK_BUTTONS:
+        def over_button():
+            live=current()
+            if not live:return False
+            l,t,r,b=live[1]
+            return l<=point[0]<r and t<=point[1]<b
+        return panel_click(window,*point,over_button)
     if a[3]!=ident:
         if not panel_click(window,*point,valid,hover=True):return False
         a=wait_focus(a[3])
@@ -100,40 +111,71 @@ def navigate_hand(p,window,room,ident,target,valid):
     return False
 
 
-def navigate_choice(p,window,room,ident,side,valid):
-    # IMC_Menu maps A/D to MenuLeft/Right and Space to MenuSelect. UINav
-    # moves the pointer to the focused button's centre (DefaultUINavSettings).
-    def focused(bounds):
-        _,(l,t,r,b),other=bounds
-        _,_,w,h=win32gui.GetClientRect(window)
-        if not w or not h:return False
-        x,y=win32gui.ScreenToClient(window,win32gui.GetCursorPos())
-        centered=l+.15*(r-l)<=x/w<=r-.15*(r-l) and t<=y/h<=b+.03
-        # A confined cursor may not reach the right hand on a 4K mirror.
-        # Check for the 60/1080 vertical lift seen during Focus_Hand instead.
-        if other and min(t,other[1])>.46 and max(t,other[1])<.63:
-            if .03<abs(t-other[1])<.09:return t<other[1]
-        return centered
-
+def navigate_choice(p,window,room,ident,choice,valid):
+    side,_,_,ids=choice
+    recovering=False
     def current():
         bounds=choice_bounds(room,ident)
-        if not bounds or bounds[0]!=side or not valid():return None
-        if any(p._key_state.values()):return None
+        if not bounds or bounds[3]!=ids or not valid() or any(p._key_state.values()):return None
         return bounds
+
+    def focus(bounds):
+        _,(l,t,r,b),other,_=bounds
+        # The two hands rest at y=.593 and rise by 60/1080 on focus.
+        # Moving our own pointer over a hand is NOT evidence of native focus.
+        if other and min(t,other[1])>.46 and max(t,other[1])<.63:
+            # A hand partway through its return animation can still be ~36 px up.
+            if .043<abs(t-other[1])<.09:return 'target' if t<other[1] else 'other'
+            return 'off-row' if min(t,other[1])>.57 else 'moving'
+        if recovering:return 'moving'
+        # Single-sided and nonstandard choices retain UINav's centre signal.
+        _,_,w,h=win32gui.GetClientRect(window)
+        if not w or not h:return 'unknown'
+        x,y=win32gui.ScreenToClient(window,win32gui.GetCursorPos())
+        centered=l+.15*(r-l)<=x/w<=r-.15*(r-l) and t<=y/h<=b+.03
+        return 'target' if centered else 'unknown'
+
+    def wait_for_hand(either):
+        deadline=time.monotonic()+.18
+        while True:
+            time.sleep(.012)
+            bounds=current()
+            if not bounds:return None
+            state=focus(bounds)
+            if state=='target' or (either and state=='other') or time.monotonic()>=deadline:return bounds
 
     bounds=current()
     if not bounds:return False
+    if focus(bounds)=='moving':
+        bounds=wait_for_hand(True)
+        if not bounds:return False
+    if focus(bounds)=='off-row':
+        # A/D alone may stay among HelpNav_Coin and its neighbours.
+        # Request hover only, then step down through the help rows if necessary.
+        recovering=True
+        l,t,r,b=bounds[1]
+        if not panel_click(window,(l+r)/2,(t+b)/2,valid,hover=True):return False
+        bounds=wait_for_hand(True)
+        steps=[]
+        for key in ('S','Down','S'):
+            if not bounds or focus(bounds) in ('target','other'):break
+            if not pulse(p,key):return False
+            steps.append(key)
+            bounds=wait_for_hand(True)
+        p.log('choice recovery id=%d down=%s focus=%s'%(ident,','.join(steps) or 'hover',
+                                                        focus(bounds) if bounds else 'cancelled'))
+        if not bounds:return False
+        bounds=current()
+        if not bounds:return False
+    # Keep the horizontal route for help icons adjacent to a hand. A cursor
+    # warp must still never authorize Space if neither hand actually lifts.
     for key in (('D','Right') if side else ('A','Left')):
-        if focused(bounds):break
+        if focus(bounds)=='target':break
         if not pulse(p,key):return False
-        deadline=time.monotonic()+.15
-        while time.monotonic()<deadline:
-            time.sleep(.012)
-            bounds=current()
-            if not bounds:return False
-            if focused(bounds):break
+        bounds=wait_for_hand(False)
+        if not bounds:return False
     bounds=current()
-    return bool(bounds and focused(bounds) and pulse(p,'Space'))
+    return bool(bounds and focus(bounds)=='target' and pulse(p,'Space'))
 
 
 def dragging(room,now):
@@ -168,15 +210,25 @@ def panel_click(window,u,v,still_valid,hover=False):
         if old:dpi(c.c_void_p(old))
 
 
+class Selection(NamedTuple):
+    pid: int
+    selected: int
+    mode: int
+    kind: int
+    since: int
+
+
 def glass_sample(room,now):
-    if not room or not c.c_uint32.from_address(room+12).value:
-        return None
+    if not room:return None
+    kind=c.c_uint32.from_address(room+12).value
+    if kind not in (RAY_GLASS,RAY_PICKUP):return None
     address=room+2832
-    seq,pid,tick,count,selected,mode=struct.unpack('<IIQIII',c.string_at(address,28))
+    seq,pid,tick,count,selected,mode,pickup,since=struct.unpack('<IIQIIIB3xQ',c.string_at(address,40))
     if (seq&1 or seq!=c.c_uint32.from_address(address).value or
+            pickup!=int(kind==RAY_PICKUP) or since>tick or c.c_uint32.from_address(room+8).value or
             not pid or not 0<=now-tick<130 or not 0<count<=32 or mode>1):
         return None
-    return pid,selected,mode
+    return Selection(pid,selected,mode,kind,since)
 
 
 def wake_pointer(window,pid,room):
@@ -228,6 +280,7 @@ def make_assist(p):
     win32event.ResetEvent(selected_event)
     pressed = consumed = False
     signalled = False
+    stage = None
     stick_until = 0
     tick=c.windll.kernel32.GetTickCount64
     tick.restype=c.c_ulonglong
@@ -238,15 +291,26 @@ def make_assist(p):
     navigation=False
     last_hit=0
     preview_id=preview_start=0
+    inspect_since=inspect_wake=0
+    inspect_live=False
+    def panel_page(room):
+        screen=p.u32(room,0)
+        if p.u32(room,8):return screen==COMIC and c.c_ubyte.from_address(room+256+1215).value==COMIC
+        return screen==MATCH
+
     def target_alive(room,ident,u,v,geometry,side=None):
         # Check the current game-thread widget list, even when rendering lags.
-        if not ident or p.u32(room,8) or p.u32(room,0)!=7 or dragging(room,tick()):return False
+        if not ident or not panel_page(room) or dragging(room,tick()):return False
         if not (0<=u<1 and 0<=v<1):return False
         # The game may still list a button after its last rendered panel vanished.
         bus=room+64
         layout=p.u32(bus,0)
         shown=c.c_uint64.from_address(bus+8).value
-        if layout&1 or not shown or not 0<=tick()-shown<110 or geometry!=p.u32(bus,88):return False
+        # The movie is placed by the presenter, not by the match Slate pass.
+        story=p.u32(room,0)==COMIC
+        if story:
+            if geometry!=p.u32(room,4):return False
+        elif layout&1 or not shown or not 0<=tick()-shown<110 or geometry!=p.u32(bus,88):return False
         table=room+256
         seq=p.u32(table,0)
         n=p.u32(table,16)
@@ -263,13 +327,15 @@ def make_assist(p):
             else:
                 match=(p.f32(rect,0)<=u<p.f32(rect,8) and p.f32(rect,4)<=v<p.f32(rect,12)
                        and ident not in (p.u32(table,1128),p.u32(table,1132)))
-            return match and seq==p.u32(table,0) and layout==p.u32(bus,0)
+            return (match and seq==p.u32(table,0) and panel_page(room) and
+                    (story and geometry==p.u32(room,4) or not story and layout==p.u32(bus,0)))
         return False
 
     def panel_input(room,blocked,edge,casting,stick_busy):
         nonlocal last_tap,last_click,preview_id,preview_start
-        if p.u32(room,0)!=7 or blocked or casting or stick_busy:preview_id=0
-        if p.u32(room,0)!=7:return False
+        page=panel_page(room)
+        if not page or blocked or casting or stick_busy:preview_id=0
+        if not page:return False
         bus=room+64
         seq=p.u32(bus,56)
         direct=seq and not seq&1 and seq!=last_tap
@@ -302,7 +368,7 @@ def make_assist(p):
                 if preview_start and tick()-preview_start>=65:
                     target=hand_target(room,ident)
                     preview_start=0
-                    if target and target[0] in ('card','duel') and target[3]!=ident:
+                    if target and target[3]!=ident:
                         win=p._game_window()
                         def live():
                             return (win and win32gui.GetForegroundWindow()==win and
@@ -310,7 +376,9 @@ def make_assist(p):
                                     p.u32(cursor,4)==ident and target_alive(room,ident,u,v,geometry,target[0]))
                         if live():panel_click(win,*target[2],live,hover=True)
                 return False
-            if stick_busy and not choice_bounds(room,ident):return False
+            if stick_busy and not choice_bounds(room,ident):
+                hit=hand_target(room,ident)
+                if not hit or hit[0] not in CHECK_BUTTONS:return False
             # Consume a stale pointed press so it cannot confirm a different
             # keyboard-focused choice on the same frame.
             if not 0<=tick()-stamp<110:return True
@@ -345,7 +413,7 @@ def make_assist(p):
             p.log('%s %s id=%d sent=%s'%('touch' if direct else 'ray',side,ident,sent))
             return True
         if choice:
-            sent=navigate_choice(p,window,room,ident,side,valid_panel)
+            sent=navigate_choice(p,window,room,ident,choice,valid_panel)
             last_click=tick()
             p.log('%s choice=%s id=%d space_sent=%s'%('touch' if direct else 'ray',
                   'right' if side else 'left',ident,sent))
@@ -364,8 +432,32 @@ def make_assist(p):
         return (not seq&1 and p.u32(room,20) and 0<=now-stamp<120 and
                 0<=now-ray<120 and ray>since and seq==p.u32(room,16))
 
+    def inspect_hover(room,now):
+        nonlocal inspect_since,inspect_wake,inspect_live
+        table=room+256
+        seq=p.u32(table,0)
+        stamp=c.c_uint64.from_address(table+8).value
+        since=c.c_uint64.from_address(room+168).value
+        if (seq&1 or not 0<=now-stamp<250 or p.u32(room,8) or p.u32(room,12)!=RAY_INSPECT or
+                p.u32(room,20)!=RAY_INSPECT or not 0<=now-c.c_uint64.from_address(room+24).value<120 or
+                not since or c.c_ubyte.from_address(table+1212).value!=CHECK_STATUS or seq!=p.u32(table,0)):
+            return
+        if since!=inspect_since:
+            inspect_since,inspect_wake,inspect_live=since,0,False
+        # The game owns BP_Drink.OnBegin/EndCursorOver. A click would instead
+        # send Drink.Selected. Only wake mouse mode, never press a button here.
+        live=ray_fresh(room)
+        if live and not inspect_live:p.log('status hover: native cursor trace active')
+        inspect_live=live
+        if not inspect_wake or (not live and now-inspect_wake>=750):
+            pid=p.u32(room,2836)
+            if pid and wake_pointer(p._game_window(),pid,room):
+                inspect_wake=now
+                p.log('status hover: pointer requested hand=%d'%p.u32(room,164))
+
     def route(direction,pose,cancel,confirm=False,trigger=False):
         nonlocal pressed,consumed,signalled,stick_until,wake_at,wake_pid,last_hit,idle_since,navigation
+        nonlocal stage
         room=pose+1024 if pose else 0
         now=tick()
         if direction or cancel:
@@ -379,17 +471,25 @@ def make_assist(p):
             last_hit=0
             c.c_uint32.from_address(room+56).value=0
             return 0,False
-        sample=None if cancel else glass_sample(room,now)
+        inspecting=bool(room and (p.u32(room,20)==RAY_INSPECT or (p.u32(room,0)==7 and
+                        (p.u32(room,12)==RAY_INSPECT or c.c_ubyte.from_address(room+256+1212).value==CHECK_STATUS))))
+        sample=None if cancel or inspecting else glass_sample(room,now)
         visible=bool(sample)
+        label='pickup' if sample and sample.kind==RAY_PICKUP else 'glass'
+        current=(sample.pid,sample.kind,sample.since) if sample else None
+        if current!=stage:
+            stage=current
+            navigation=False
+            wake_at=wake_pid=idle_since=last_hit=0
+            if room:c.c_uint32.from_address(room+56).value=0
+            if sample:p.log('%s stage=%d mode=%d'%(label,sample.since,sample.mode))
         if visible!=signalled:
             (win32event.SetEvent if visible else win32event.ResetEvent)(selected_event)
             signalled=visible
-            navigation=False
-            idle_since=0
-            p.log('glass targets=%s'%visible)
+            p.log('selection targets=%s'%visible)
         if direction and visible:navigation=True
         if trigger and now>=stick_until:navigation=False
-        if room and (not sample or sample[2] or not p.u32(room,20) or now<stick_until):
+        if room and (not sample or sample.mode or p.u32(room,20)!=sample.kind or now<stick_until):
             last_hit=0
             c.c_uint32.from_address(room+56).value=0
         try:
@@ -397,10 +497,25 @@ def make_assist(p):
             if room and panel_input(room,cancel,edge,casting,now<stick_until):
                 consumed=confirm
                 return 0,False
+            # A trigger in the gap between Back and Skip must not become Space.
+            # Keep the physical confirm button available for native navigation.
+            if (room and trigger and edge and p.u32(room,0)==MATCH and
+                    c.c_ubyte.from_address(room+256+1214).value and
+                    0<=now-c.c_uint64.from_address(room+264).value<250):
+                consumed=True
+                return direction,False
+            if inspecting:
+                consumed=confirm
+                wake_pid=idle_since=0
+                if not cancel and p.u32(room,0)==7 and now>=stick_until and casting:inspect_hover(room,now)
+                return direction,False
+            if sample and casting and p.u32(room,20)!=sample.kind:
+                if edge:consumed=True
+                return direction,False
             if not sample or not casting or now<stick_until or navigation:
                 wake_pid=0
                 idle_since=0
-            elif sample[2]==1 or not ray_fresh(room) or (trigger and not sample[1]):
+            elif sample.mode==1 or not ray_fresh(room) or (trigger and not sample.selected):
                 last_hit=0
                 c.c_uint32.from_address(room+56).value=0
                 if not idle_since:idle_since=now
@@ -408,29 +523,31 @@ def make_assist(p):
                 # before confirming. Never sweep the desktop on ordinary misses.
                 pose_age=now-c.c_uint64.from_address(room+24).value
                 waiting=trigger or now-idle_since>=65
-                if waiting and 0<=pose_age<120 and now-wake_at>(750 if wake_pid==sample[0] else 250):
-                    if wake_pointer(p._game_window(),sample[0],room):
-                        wake_at,wake_pid=now,sample[0]
-                        p.log('glass pointer requested during %s, waiting for a fresh native hit'%('pull' if trigger else 'aim'))
-                if trigger or sample[2]==0 or waiting:
+                if waiting and 0<=pose_age<120 and now-wake_at>(750 if wake_pid==sample.pid else 250):
+                    if wake_pointer(p._game_window(),sample.pid,room):
+                        wake_at,wake_pid=now,sample.pid
+                        p.log('%s pointer requested during %s, waiting for a fresh native hit'%(label,'pull' if trigger else 'aim'))
+                if trigger or sample.mode==0 or waiting:
                     if edge:consumed=True
                     return direction,False
             else:
                 idle_since=0
             # Gamepad focus is not a cursor hit. Direction input and Space
             # remain native until the selector switches back to mouse mode.
-            if sample and now>=stick_until and sample[2]==0 and not navigation:
-                pid,selected,_=sample
+            if sample and now>=stick_until and sample.mode==0 and not navigation:
+                pid,selected=sample.pid,sample.selected
                 since=c.c_uint64.from_address(room+168).value
                 def ready():
-                    return (ray_fresh(room) and c.c_uint64.from_address(room+168).value==since and
-                            c.c_uint64.from_address(room+144).value>wake_at and
-                            c.c_uint64.from_address(room+2840).value>max(wake_at,since))
+                    after=max(wake_at,since,sample.since)
+                    return (p.u32(room,20)==sample.kind and p.u32(room,12)==sample.kind and
+                            ray_fresh(room) and c.c_uint64.from_address(room+168).value==since and
+                            c.c_uint64.from_address(room+144).value>after and
+                            c.c_uint64.from_address(room+2840).value>after)
                 hovered=bool(selected and ready())
                 c.c_uint32.from_address(room+56).value=int(hovered)
                 hit=selected if hovered else 0
                 if hit!=last_hit:
-                    p.log('glass target=%d hand=%d'%(hit,p.u32(room,164)))
+                    p.log('%s target=%d hand=%d'%(label,hit,p.u32(room,164)))
                     last_hit=hit
                 if edge and casting:
                     consumed=True
@@ -440,7 +557,7 @@ def make_assist(p):
                     if hovered and not sent and trigger and valid() and now-wake_at>250:
                         wake_at,wake_pid=now,pid
                         wake_pointer(p._game_window(),pid,room)
-                    p.log('glass ray target=%d delivered=%s'%(hit,sent))
+                    p.log('%s ray target=%d delivered=%s'%(label,hit,sent))
             elif edge and casting and not visible and not cancel:
                 # A queued press from before a scene change must not become Space.
                 consumed=True

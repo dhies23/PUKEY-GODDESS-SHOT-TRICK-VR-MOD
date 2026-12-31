@@ -5,9 +5,19 @@
 static int draws;
 static float widths[2*tileCount], heights[2*tileCount];
 static RasterProbe* probe=nullptr;
+static int expectedLayers=-1;
 static void record(void*, const void*, const void* input, const void* batches, int first, TIntervalI32)
 {
     assert(draws < 2*tileCount);
+    if(expectedLayers>=0){
+        auto view=(const SF_View*)batches;
+        int layers=0;
+        for(int i=first;i>=0;i=view->data[i].next){
+            assert(i<view->num && layers<100000);
+            layers=layers*10+view->data[i].layer;
+        }
+        assert(layers==expectedLayers);
+    }
     const float* matrix = (const float*)((const BYTE*)input + SPI_MATRIX);
     if(probe)probe->draw(matrix,((const SF_View*)batches)->data[first].clip->scissor.value,draws);
     widths[draws] = matrix[0];
@@ -29,6 +39,34 @@ static void check(int w, int h, bool same, int load, int expected, SF_View* view
     assert(draws == expected);
     if (expected == 1) assert(widths[0] == 2.f/w && heights[0] == -2.f/h);
     else if(!view) assert(widths[0] < 2.f/w && widths[1] < 2.f/w);
+}
+static void check_common_frame(SpatialControl* room){
+    uintptr_t frame[]={1,0x456789},other[]={1,0x567890};
+    SF_Batch layers[5]={};SF_View view={layers,5};
+    for(int i=0;i<5;i++){
+        layers[i].layer=i+1;layers[i].next=i==4?-1:i+1;
+        layers[i].resource=i%2?other:frame;
+    }
+    layers[3].shaderType=2;
+    g_frameTexture=frame[1];g_skill=0;
+    for(auto k:{Normal,Match,Credits,Opening,PlayerAnimation,Comic,StoryImage,Ending}){
+        room->screen=k;
+        expectedLayers=storyScreen(k)?12345:24;
+        check(2560,1440,true,1,2,&view);
+        check(1024,1024,false,1,1,&view);
+        assert(layers[1].next==2 && layers[3].next==4);
+    }
+    room->screen=Match;
+    expectedLayers=24;
+    layers[1].custom=other;check(2560,1440,true,1,2,&view);layers[1].custom=nullptr;
+    layers[0].next=-1;check(2560,1440,true,1,0,&view);
+    layers[0].next=1;layers[4].next=0;
+    const void* intact=&view;int first=0;
+    assert(!sf_remove_frame(intact,first,frame[1]) && intact==&view && !first);
+    layers[4].next=-1;
+    g_frameTexture=0;expectedLayers=12345;check(2560,1440,true,1,2,&view);
+    expectedLayers=-1;
+    puts("PASS frame removal at head, middle and tail in both eyes, fallback and native pass; preserve story, ending, labels and source list");
 }
 static void check_scene_entry(SF_View* view)
 {
@@ -133,6 +171,43 @@ static void check_scene_entry(SF_View* view)
     check(2560,1440,true,1,2,view);
     assert(!bus->layoutTime);
     puts("PASS masked popup, full menu, expired layout and unmodified game stencil");
+    check_common_frame(room);
+    {
+        // The reported screenshot was taken during selection, not RunSkill.
+        uintptr_t frame[]={7,0x1234},key[]={7,0x9876};
+        SF_Batch list[2]={};list[0].layer=1;list[0].resource=frame;list[0].next=1;
+        list[1].layer=2;list[1].resource=key;list[1].next=-1;SF_View page={list,2};
+        UiLayout cancel={};cancel.battle=cancel.fullPage=true;
+        cancel.add(.795f,.794f,.914f,.851f,91);cancel.arrange();
+        g_frameTexture=frame[1];expectedLayers=2;room->supported=RayGlass;
+        auto now=GetTickCount64();gameUI(room)->send(cancel,now);pvr_ap_publish(g_ap,1,now,q,p,0);
+        check(2560,1440,true,1,2,&page);
+        assert(shownUI(room)->get(shown,GetTickCount64()) && !shown.skill && room->supported==RayGlass);
+        assert(bus->layoutTime && shown.count==1 && shown.hit(.85f,.82f)->id==91);
+        g_frameTexture=0;expectedLayers=-1;
+        puts("PASS glass selection with standalone Back, no RunSkill: frame removed and button still hit-testable");
+    }
+    {
+        UiLayout keys={};keys.fullPage=keys.grouped=true;
+        keys.add(.03f,.89f,.145f,.945f,8);keys.add(.85f,.89f,.965f,.945f,9);
+        SF_Batch mixed[3]={};mixed[0].shaderType=6;mixed[0].next=1;
+        mixed[1].custom=&mixed[1];mixed[1].next=2;mixed[2].shaderType=7;mixed[2].next=-1;
+        SF_View btns={mixed,3};
+        auto render=[&](BYTE flags,int n){
+            g_skill=keys.skill=flags;keys.arrange();auto now=GetTickCount64();gameUI(room)->send(keys,now);
+            pvr_ap_publish(g_ap,1,now,q,p,0);check(2560,1440,true,1,n*2,&btns);
+            assert(!!bus->layoutTime==!!n);
+            if(n)assert(shownUI(room)->get(shown,GetTickCount64()) && shown.skill==flags && shown.activeCount()==n);
+        };
+        render(7,2);render(3,1);render(7,2);
+        pvr_ap_publish(g_ap,1,GetTickCount64()-500,q,p,0);
+        check(2560,1440,true,1,0,&btns);assert(!bus->layoutTime);
+        render(1,0);render(7,2);
+        mixed[2].next=2;check(2560,1440,true,1,0,&btns);assert(!bus->layoutTime);
+        g_skill=0;
+        gameUI(room)->send(ui,GetTickCount64());check(2560,1440,true,1,2,view);
+        puts("PASS skill-only stereo crops, blur/custom rejection, no fallback on fades, bad batch or lost pose, HUD restored");
+    }
     g_origPlayerView=[](void*,FVec3*,FRot*){};
     nativeProject=[](void*,const void*,FVec3*,FVec3*){return false;};
     room->supported=room->enabled=1;
@@ -152,6 +227,20 @@ static void check_scene_entry(SF_View* view)
         assert(fabs(source.Z+distance*direction.Z+22)<.01);
     }
     puts("PASS both controller origins, native world rays intersect left/center/right glass fixtures");
+    room->supported=RayInspect;
+    assert(!glassProject(room,nullptr,&source,&direction));
+    room->enabled=RayInspect;
+    for(float origin:{-.15f,.15f})for(float x:{-.22f,0.f,.22f}){
+        room->hand[0]=origin;
+        auto d=unitRoom({x-origin,.25f,-.92f});
+        memcpy(room->dir,&d,sizeof(d));room->time=GetTickCount64();
+        assert(glassProject(room,nullptr,&source,&direction));
+        double distance=(120-source.X)/direction.X;
+        assert(distance>0 && fabs(source.Y+distance*direction.Y-100*x)<.01);
+        assert(fabs(source.Z+distance*direction.Z-15)<.01);
+    }
+    room->supported=RayGlass;assert(!glassProject(room,nullptr,&source,&direction));
+    puts("PASS both hands aim at three status bottle fixtures; stale glass/inspection rays rejected");
     room->enabled=0;
     assert(!glassProject(room,nullptr,&source,&direction));
     puts("PASS controller glass ray and native fallback with read-only head pose");
@@ -166,6 +255,13 @@ static void check_scene_entry(SF_View* view)
     for(int width:{1280,2560,3840}){
         g_fullW=width;g_fullH=width*9/16;
         raster.resize(width,g_fullH);
+        {
+            UiLayout keys={};keys.fullPage=keys.grouped=true;g_skill=keys.skill=7;
+            keys.add(.025f,.893f,.135f,.947f,801);keys.add(.865f,.893f,.975f,.947f,802);keys.arrange();
+            auto now=GetTickCount64();gameUI(room)->send(keys,now);pvr_ap_publish(g_ap,1,now,q,p,0);
+            raster.begin(2);check(width,g_fullH,true,1,4,view);raster.verify(true);
+            g_skill=0;
+        }
         for(float bottom:{200.f/2160,450.f/2160}){
             ui.dialogueBottom=bottom;ui.arrange();
             float edge=ui.panels[0].b,cut=edge*g_fullH,w=(float)width,h=(float)g_fullH;
@@ -208,6 +304,7 @@ static void check_scene_entry(SF_View* view)
         }
     }
     probe=nullptr;
+    puts("PASS WARP full-screen dimmer limited to two small independent button rectangles per eye at 720p/1440p/2160p");
     printf("PASS D3D11 WARP stereo clipping, continuous coin and frame, %d frames at 720p/1440p/2160p\n",frames);
     CloseHandle(section);
 }

@@ -28,6 +28,13 @@ struct RasterProbe {
                 v.p=mul(float4(uv*size,0,1),m);v.uv=uv;return v;
             }
             float4 PS(V v):SV_Target {
+                if(split==2){
+                    // A full screen dimmer behind two distant source buttons.
+                    bool back=drawIndex==0 || drawIndex==2;
+                    bool inside=abs(v.uv.x-(back?.08:.92))<.061 && abs(v.uv.y-.92)<.031;
+                    if((drawIndex<2)!=(v.p.x<size.x*.5) || !inside)return float4(1,0,0,1);
+                    return back?float4(0,1,0,1):float4(0,0,1,1);
+                }
                 if(split<0){
                     if((drawIndex==0)!=(v.p.x<size.x*.5))return float4(1,0,0,0);
                     // A coin and two frame rails cross the old dialogue cut.
@@ -107,6 +114,10 @@ struct RasterProbe {
         }
         ctx->Unmap(readback.Get(),0);
         assert(!wrong);
+        if(params.edge==2){
+            for(int n:hits)assert(n>w*h/2000 && n<w*h/200);
+            return;
+        }
         if(params.edge<0){
             for(int i=0;i<2;i++){
                 assert(lines[i]==1 && inkHeight[i]>h/10);

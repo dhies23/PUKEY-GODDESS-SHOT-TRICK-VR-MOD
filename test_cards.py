@@ -14,8 +14,7 @@ def replay(width,height):
     gui.GetClientRect.return_value=(0,0,width,height)
     gui.GetForegroundWindow.return_value=12
     proc.GetWindowThreadProcessId.return_value=(0,7)
-    clock=c.windll.kernel32.GetTickCount64
-    clock.restype=c.c_ulonglong
+    clock=Mock(side_effect=lambda:10000+round(stamp*1000))
     struct.pack_into('<I',buf,1024,7)
     struct.pack_into('<I',buf,3860,7)
     struct.pack_into('<III',buf,1176,9,9,9)
@@ -52,7 +51,8 @@ def replay(width,height):
     gui.PostMessage.side_effect=post
     timer.sleep.side_effect=sleep
     timer.monotonic.side_effect=lambda:stamp
-    with patch.multiple(helper,win32api=api,win32gui=gui,win32process=proc,win32event=Mock(),time=timer), \
+    with patch.object(c.windll.kernel32,'GetTickCount64',clock), \
+         patch.multiple(helper,win32api=api,win32gui=gui,win32process=proc,win32event=Mock(),time=timer), \
          patch.multiple(pad,_game_window=lambda:12,log=Mock(),_key=key):
         for direct in (False,True):
             for event,ident,focus,expected in [('right',33,31,[68,68,32]),('left',31,32,[65,32]),
@@ -79,8 +79,9 @@ def replay(width,height):
         struct.pack_into('<I',buf,1144,0)
         struct.pack_into('<IIffQ',buf,3800,2,32,.48,.73,clock())
         route(0,base,False)
-        import time
-        time.sleep(.075);layout();struct.pack_into('<Q',buf,3816,clock())
+        sleep(.064);struct.pack_into('<Q',buf,3816,clock())
+        route(0,base,False);assert not clicks and not keys
+        sleep(.011);struct.pack_into('<Q',buf,3816,clock())
         route(0,base,False);route(0,base,False)
         assert [m for m,_,_ in clicks]==[0x200] and not keys and focus==32
         print('PASS card hover only, ordered focus, duel delay, centred status, single confirmation, wrong/stale/lost cancelled',width,height)

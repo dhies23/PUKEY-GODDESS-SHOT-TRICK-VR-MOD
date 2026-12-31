@@ -40,8 +40,10 @@ int main(){
         if(scenario==2){ui.fullPage=true;ui.arrange();assert(ui.activeCount()==1);}
         if(menu){
             room->screen=Normal;
-            g.panel.anchorValid=true;g.panel.anchor.position={0,-.085f,-.49f};
-            anchor={true,{0,-.085f,-.49f},{1,0,0},{0,1,0}};
+            g.panel.anchorValid=false;EnsurePanelAnchor(g.panel);
+            auto a=g.panel.anchor.position;
+            assert(fabsf(a.z+1.10f)<.0001f && fabsf(menuWidth()-1.28f)<.0001f);
+            anchor={true,{a.x,a.y,a.z},{1,0,0},{0,1,0}};
             memset(ui.panels,0,sizeof(ui.panels));
             ui.panels[0]={0,0,1,1,0,0,0,menuWidth(),0};
         }
@@ -88,6 +90,74 @@ int main(){
             }
         }
         printf("PASS both hands, five button locations, scenario %d\n",scenario);
+    }
+    {
+        Sleep(315);
+        g_pvrCtrl.aimValid[0]=g_pvrCtrl.aimValid[1]=true;
+        g_pvrCtrl.aimPose[0].orientation=g_pvrCtrl.aimPose[1].orientation={0,0,0,1};
+        for(int h=0;h<2;h++){
+            auto a=g.panel.anchor.position;
+            g_pvrCtrl.triggerValue[h]=.25f;g_pvrCtrl.triggerValue[1-h]=0;
+            for(float u:{.14f,.50f,.91f}){
+                const float v=h?.23f:.72f;
+                auto from=RoomPoint{a.x+(u-.5f)*menuWidth(),a.y+(.5f-v)*menuHeight(),-.35f};
+                auto pos=from+GloveDraw::aimOrigin(h)*(-1);
+                g_pvrCtrl.aimPose[h].position={pos.x,pos.y,pos.z};
+                g_pvrCtrl.aimPose[1-h].position={0,-.22f,-.28f};
+                gameUI(room)->send({},GetTickCount64());
+                prepareHands(room,false,true);
+                assert(menuRay.active && menuRay.hit && fabsf(menuRay.end.z-a.z)<.0001f);
+                assert(gloves.suit.tracked==3 && gloves.count>0 && !menuFinger.id && !room->enabled);
+                float reticle[4];auto clicks=g.panel.clickCount;
+                g_pvrCtrl.triggerClicked[h]=true;
+                assert(UpdatePanelGaze(g.panel,reticle));g_pvrCtrl.triggerClicked[h]=false;
+                PvrAimState aim={};assert(pvr_aim_read(pvr_aim_at(bytes),&aim));
+                assert(!aim.touchId && aim.clickPending==clicks+1 && !reticle[2]);
+                assert(fabsf(aim.normU-u)<.0001f && fabsf(aim.normV-v)<.0001f);
+            }
+        }
+        g_pvrCtrl.aimPose[1].position={1.4f,0,-.28f};prepareHands(room,false,true);
+        assert(menuRay.active && !menuRay.hit && !UpdatePanelGaze(g.panel,nullptr));
+        g_pvrCtrl.aimValid[0]=g_pvrCtrl.aimValid[1]=false;prepareHands(room,false,true);
+        assert(!menuRay.active && !gloves.suit.tracked && !gloves.count);
+        introScreen=true;assert(menuWidth()==2.72f);introScreen=false;
+        puts("PASS 1.10 m menu, both hands, six ray clicks without widget data and lost tracking");
+    }
+    {
+        room->screen=Match;bus->anchor={true,{0,0,0},{1,0,0},{0,1,0}};
+        UiLayout keys={};keys.skill=SkillActive|SkillBack|SkillSkip;
+        keys.add(.02f,.90f,.135f,.956f,801);keys.add(.85f,.90f,.965f,.956f,802);keys.arrange();
+        for(int h=0;h<2;h++)for(int j=0;j<2;j++){
+            Sleep(315);
+            auto tile=keys.panels[j];auto a=keys.buttons[j];
+            g_pvrCtrl.aimValid[h]=true;g_pvrCtrl.aimValid[1-h]=false;g_pvrCtrl.activeHand=h;
+            auto frame=[&](float distance,float pull){
+                trigger=g_pvrCtrl.triggerValue[h]=pull;
+                auto pos=RoomPoint{tile.x,tile.y,distance-tile.z}+GloveDraw::aimOrigin(h)*(-1);
+                g_pvrCtrl.aimPose[h].position={pos.x,pos.y,pos.z};
+                bus->geometry=48;bus->layoutTime=GetTickCount64();
+                gameUI(room)->send(keys,bus->layoutTime);shownUI(room)->send(keys,bus->layoutTime);
+                prepareHands(room,true,false);
+                auto cursor=pointerUI(room);
+                assert(!room->enabled && cursor->id==a.id && a.contains(cursor->u,cursor->v));
+            };
+            auto seq=bus->tapSeq;
+            frame(.22f,.9f);assert(bus->tapSeq==seq);
+            Sleep(115);frame(.065f,0);frame(.015f,0);frame(.006f,0);frame(.003f,0);
+            assert(bus->tapSeq==seq+2 && bus->tapId==a.id && a.contains(bus->u,bus->v));
+        }
+        puts("PASS skill keys: both hands, original UV, ray and exactly one touch each");
+        RoomBoard screen={true,{0,-.07f,-storyDepth},{1,0,0},{0,1,0}};
+        UiLayout movie={};movie.story=Comic;movie.add(.85f,.90f,.965f,.956f,901);
+        room->screen=Comic;room->status=1;room->center=32;
+        auto pos=screen.center+RoomPoint{.4075f*storyWidth,-.428f*storyWidth*9/16,1}+GloveDraw::aimOrigin(1)*(-1);
+        g_pvrCtrl.aimPose[1].position={pos.x,pos.y,pos.z};g_pvrCtrl.triggerValue[1]=trigger=.85f;
+        gameUI(room)->send(movie,GetTickCount64());prepareHands(room,false,false,&screen);
+        assert(pointerUI(room)->id==901 && bus->pointerGeometry==32 && !room->enabled && !menuRay.active);
+        room->screen=Ending;prepareHands(room,false,false,&screen);
+        assert(!pointerUI(room)->id && !gloves.suit.tracked && !gloves.count);
+        room->screen=Match;room->status=0;room->center=0;
+        puts("PASS Comic skip on story plane, no stale pointer or hands over ending");
     }
     SetEvent(event);
     {
@@ -212,6 +282,70 @@ int main(){
             assert(bus->tapSeq==seq+2 && bus->tapId==a.id);
         }
         puts("PASS both hands: ray and exactly one fingertip tap on tilted card, duel and status");
+    }
+    {
+        ui={};ui.add(.750f,.538f,.999f,.993f,13,1);
+        ui.add(.812f,.444f,1,.524f,14);ui.handButton=14;
+        ui.add(.812f,.530f,1,.609f,15);ui.statusButton=15;ui.arrange();
+        auto pane=ui.panels[3].plane(bus->anchor,bus->aspect);
+        for(int h=0;h<2;h++)for(int i:{1,2}){
+            Sleep(315);
+            auto a=ui.buttons[i];
+            auto point=pane.center+pane.right*.76f+pane.up*(1-a.t-a.b);
+            g_pvrCtrl.aimValid[h]=true;g_pvrCtrl.aimValid[1-h]=false;g_pvrCtrl.activeHand=h;
+            auto frame=[&](float d,float pull){
+                trigger=g_pvrCtrl.triggerValue[h]=pull;
+                auto pos=point+RoomPoint{0,0,d}+GloveDraw::aimOrigin(h)*(-1);
+                g_pvrCtrl.aimPose[h].position={pos.x,pos.y,pos.z};
+                bus->layoutTime=GetTickCount64();bus->geometry=52;
+                shownUI(room)->send(ui,bus->layoutTime);
+                prepareHands(room,true,false);
+                assert(pointerUI(room)->id==a.id && !room->enabled);
+            };
+            auto before=bus->tapSeq;
+            frame(.24f,0);frame(.24f,.92f);assert(bus->tapSeq==before);
+            Sleep(110);frame(.065f,0);frame(.011f,0);frame(.008f,0);
+            assert(bus->tapSeq==before+2 && bus->tapId==a.id);
+        }
+        puts("PASS both controllers touch and aim at hand/status above large right choice");
+        ResetEvent(event);Sleep(215);
+        room->supported=RayInspect;
+        ui={};ui.fullPage=true;ui.checkPage=CheckStatus;ui.arrange();
+        auto frame=[&](){
+            bus->layoutTime=GetTickCount64();
+            gameUI(room)->send(ui,bus->layoutTime);shownUI(room)->send(ui,bus->layoutTime);
+            prepareHands(room,true,false);
+        };
+        for(int h=0;h<2;h++){
+            g_pvrCtrl.aimValid[h]=true;g_pvrCtrl.aimValid[1-h]=false;
+            g_pvrCtrl.aimPose[h].position={0,0,0};frame();
+            assert(room->enabled==RayInspect && bus->rayHand==h+1 && gloves.count>0 && !pointerUI(room)->id);
+            g_pvrCtrl.aimValid[h]=false;frame();assert(!room->enabled);
+        }
+        g_pvrCtrl.aimValid[1]=true;
+        ui.add(.87f,.89f,.99f,.97f,16);
+        auto pos=pane.center+pane.right*.86f+pane.up*(-.86f)+RoomPoint{0,0,.26f};
+        g_pvrCtrl.aimPose[1].position={pos.x,pos.y,pos.z};frame();
+        assert(!room->enabled && pointerUI(room)->id==16);
+        g_pvrCtrl.aimPose[1].position={0,0,0};frame();assert(room->enabled==RayInspect);
+        room->supported=RayOff;ui.checkPage=CheckHand;frame();assert(!room->enabled);
+        ui={};ui.itemPage=ui.fullPage=ui.grouped=true;ui.add(.4f,.82f,.6f,.89f,99);ui.arrange();
+        frame();auto withBeam=gloves.count;
+        ui.itemPage=false;frame();assert(withBeam>gloves.count && !room->enabled && !pointerUI(room)->id);
+        ui.itemPage=true;
+        pos=pane.center+pane.up*(-.71f)+RoomPoint{0,0,.26f};
+        g_pvrCtrl.aimPose[1].position={pos.x,pos.y,pos.z};frame();
+        assert(pointerUI(room)->id==99 && !room->enabled);
+        room->screen=Normal;room->supported=RayPickup;SetEvent(event);
+        for(int h=0;h<2;h++){
+            g_pvrCtrl.aimValid[h]=true;g_pvrCtrl.aimValid[1-h]=false;
+            frame();assert(room->enabled==RayPickup && bus->rayHand==h+1 && !pointerUI(room)->id);
+            room->status=1;frame();assert(!room->enabled);room->status=0;
+        }
+        ResetEvent(event);frame();assert(!room->enabled);
+        puts("PASS world pickup without HUD, both hands, movie and close, ItemGet idle beam and OK");
+        room->supported=RayGlass;SetEvent(event);
+        puts("PASS status bottle beam without glass event or HUD, Back priority, hand swap, lost tracking and close");
     }
     room->screen=Normal;
     for(int h=0;h<2;h++){

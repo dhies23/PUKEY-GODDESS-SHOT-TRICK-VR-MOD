@@ -23,10 +23,7 @@ def replay_choices(width,height):
     gui.GetForegroundWindow.return_value=12
     proc=Mock()
     proc.GetWindowThreadProcessId.return_value=(0,7)
-    def read_cursor(hwnd,pt):
-        if mode=='wrong':layout(1-side)
-        return pt
-    gui.ScreenToClient.side_effect=read_cursor
+    gui.ScreenToClient.side_effect=lambda hwnd,pt:pt
     struct.pack_into('<I',buf,1024,7)
     struct.pack_into('<I',buf,3860,7)
     struct.pack_into('<III',buf,1176,9,9,9)
@@ -37,7 +34,8 @@ def replay_choices(width,height):
         struct.pack_into('<IIQI',buf,1280,2,1,now,2)
         struct.pack_into('<ffffIffffI',buf,1300,0,.537 if focus==0 else .593,.258,1,72,
                          .776,.537 if focus==1 else .593,1,.998,73)
-        struct.pack_into('<II',buf,1280+1128,72,73)
+        struct.pack_into('<II',buf,1280+1128,0 if mode=='center' and side else 72,
+                         0 if mode=='center' and not side else 73)
     def key(vk,scan,down):
         events.append((vk,down))
         if down and vk in (65,68):
@@ -46,7 +44,11 @@ def replay_choices(width,height):
             if mode=='lift':layout(side)
             if mode=='center':gui.GetCursorPos.return_value=(int(u*width),int(v*height))
         return True
-    with patch.multiple(cup_assist,win32gui=gui,win32process=proc,win32event=Mock()), \
+    def sleep(seconds):
+        if mode=='wrong':layout(1-side)
+        time.sleep(seconds)
+    with patch.multiple(cup_assist,win32gui=gui,win32process=proc,win32event=Mock(),win32api=Mock(),
+                        time=Mock(sleep=sleep,monotonic=time.monotonic)), \
          patch.multiple(pad,_game_window=lambda:12,_key=key,log=Mock()):
         for direct in (True,False):
             for side,(u,v) in enumerate(((.115,.730),(.907,.804))):
@@ -56,7 +58,7 @@ def replay_choices(width,height):
                     struct.pack_into('<I',buf,3800,0)
                     gui.GetForegroundWindow.return_value=12
                     gui.GetCursorPos.return_value=(width//2,height//2)
-                    layout(side if mode=='already' else None)
+                    layout(side if mode=='already' else 1-side)
                     if mode=='moved':struct.pack_into('<f',buf,1304+side*20,.92)
                     now=clock()
                     if direct:
@@ -70,7 +72,7 @@ def replay_choices(width,height):
                     if mode in ('center','lift','already'):expected.append(32)
                     assert events==[(vk,down) for vk in expected for down in (True,False)],(direct,side,mode,events)
                     assert not any(pad._key_state.values()) and not gui.PostMessage.called
-        print('PASS WB_Choise A/D + Space, lifted/centered/already focused, lost, wrong, moved and disabled',width,height)
+        print('PASS WB_Choise A/D + Space, lifted/single centred/already focused, lost, wrong, moved and disabled',width,height)
 
 
 def run():

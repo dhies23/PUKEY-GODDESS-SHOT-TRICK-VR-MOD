@@ -29,7 +29,8 @@ for n in ['PukeVR.exe','PukeVRInput.exe']:
  for kind in ('FileVersion','ProductVersion'):
   hi,lo=info[kind+'MS'],info[kind+'LS']
   actual=f'{hi>>16}.{hi&65535}.{lo>>16}.{lo&65535}'
-  if actual!=version:raise ValueError(f'{n} {kind} {actual} differs from VERSION {version}. Run build_apps.py.')
+  expected=version+'.0' if version.count('.')==2 else version
+  if actual!=expected:raise ValueError(f'{n} {kind} {actual} differs from VERSION {version}. Run build_apps.py.')
  files[n]=exe.read_bytes()
 if f'VERSION = "{version} Universal VR"'.encode() not in files['vr_boot.py']:
  raise ValueError('Launcher title differs from VERSION')
